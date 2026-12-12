@@ -38,4 +38,4 @@ matches MoHex's move. Value accuracy is how often the predicted winner is right.
 ![Test accuracy per epoch, policy (left) and value (right)](test-accuracies.png)
 
 The GNNs beat the CNN on policy with 59% of its parameters. The CNN was best on value.
-Random node features (RNI) made no difference.
+Adding random node features (RNI) made almost no difference.
