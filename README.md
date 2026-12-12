@@ -18,3 +18,24 @@ model as TorchScript through LibTorch. MoHex's search uses that model to evaluat
 positions.
 
 The notebook uses PyTorch and PyTorch Geometric.
+
+## Results
+
+Each model was trained for 100 epochs on about 20,000 MoHex-2.0 self-play games
+(90% train, 10% test) on one A100.
+
+| Model | Policy accuracy | Value accuracy |
+|---|---|---|
+| CNN | 0.28 | 0.84 |
+| HexGridGNN | 0.38 | 0.81 |
+| ShannonGNN | 0.42 | 0.78 |
+| ShannonGNN-RNI | 0.42 | 0.75 |
+| GraphSAGE | 0.33 | 0.61 |
+
+Best test accuracy within 100 epochs. Policy accuracy is how often the top predicted move
+matches MoHex's move. Value accuracy is how often the predicted winner is right.
+
+![Test accuracy per epoch, policy (left) and value (right)](test-accuracies.png)
+
+The GNNs beat the CNN on policy with 59% of its parameters. The CNN was best on value.
+Random node features (RNI) made no difference.
