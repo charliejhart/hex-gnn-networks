@@ -59,9 +59,36 @@ def canonical_index(index, to_play):
     return int(TRANSPOSE[index]) if to_play == "B" else index
 
 
+def _edge_features():
+    """[NUM_CELLS, 2]: on the edges of the player to move (columns a and k),
+    and on the opponent's edges (rows 1 and 11)."""
+    f = torch.zeros(NUM_CELLS, 2)
+    for i in range(NUM_CELLS):
+        row, col = divmod(i, SIZE)
+        f[i, 0] = float(col in (0, SIZE - 1))
+        f[i, 1] = float(row in (0, SIZE - 1))
+    return f
+
+
+EDGE_FEATURES = _edge_features()
+
+# Features per cell for the grid models: empty, player to move, opponent,
+# on the mover's edge, on the opponent's edge. Transposing the board maps the
+# hex grid graph onto itself, so without the edge features a GNN on the grid
+# cannot tell which pair of edges the player to move must connect.
+GRID_FEATURES = 5
+
+
 def one_hot(board):
-    """[NUM_CELLS] int board -> [NUM_CELLS, 3] float features."""
+    """[..., NUM_CELLS] int board -> [..., NUM_CELLS, 3] float features."""
     return torch.nn.functional.one_hot(torch.as_tensor(board, dtype=torch.long), 3).float()
+
+
+def grid_features(board):
+    """[..., NUM_CELLS] int board -> [..., NUM_CELLS, GRID_FEATURES]."""
+    stones = one_hot(board)
+    edges = EDGE_FEATURES.expand(*stones.shape[:-1], 2)
+    return torch.cat([stones, edges], dim=-1)
 
 
 def shannon_graph(board):

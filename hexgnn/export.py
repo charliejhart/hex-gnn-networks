@@ -5,7 +5,8 @@
 The exported module takes the inputs that gnn-neurobenzene's NNEvaluator
 builds, in the canonical frame of the player to move (see hexgnn.board):
 
-    x:          float [1, NUM_CELLS, 3]  (empty, player to move, opponent)
+    x:          float [1, NUM_CELLS, 5]  (empty, player to move, opponent,
+                                          mover's edge, opponent's edge)
     adjacency:  float [NUM_CELLS, NUM_CELLS]
 
 and returns float [1, NUM_CELLS + 1]: the policy logits, then the value.
@@ -31,7 +32,7 @@ class _Exported(torch.nn.Module):
 
 def export(model, path):
     model.eval()
-    example = (hb.one_hot(torch.zeros(hb.NUM_CELLS, dtype=torch.long)).unsqueeze(0), hb.grid_adjacency())
+    example = (hb.grid_features(torch.zeros(1, hb.NUM_CELLS, dtype=torch.long)), hb.grid_adjacency())
     traced = torch.jit.trace(_Exported(model), example)
     traced.save(str(path))
     return traced

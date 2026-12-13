@@ -127,7 +127,7 @@ def split_by_game(positions, fractions=(0.8, 0.1, 0.1), seed=0):
 
 @dataclass
 class GridBatch:
-    x: torch.Tensor        # [B, NUM_CELLS, 3]
+    x: torch.Tensor        # [B, NUM_CELLS, GRID_FEATURES]
     target: torch.Tensor   # [B, NUM_CELLS]
     legal: torch.Tensor    # [B, NUM_CELLS] bool
     value: torch.Tensor    # [B]
@@ -157,7 +157,7 @@ class GridCollate:
         p = self.positions
         boards = torch.as_tensor(p.boards[indices], dtype=torch.long)
         return GridBatch(
-            x=torch.nn.functional.one_hot(boards, 3).float(),
+            x=hb.grid_features(boards),
             target=torch.as_tensor(np.stack([p.policy(i) for i in indices])),
             legal=boards == hb.EMPTY,
             value=torch.as_tensor(p.values[indices]),

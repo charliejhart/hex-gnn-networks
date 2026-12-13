@@ -85,13 +85,13 @@ class _ValueHead(nn.Module):
 
 
 class HexGridGNN(nn.Module):
-    """Message passing on the fixed hex grid. Input [B, NUM_CELLS, 3]."""
+    """Message passing on the fixed hex grid. Input [B, NUM_CELLS, GRID_FEATURES]."""
 
     graph_input = False
 
     def __init__(self, hidden_dim=128, num_layers=10):
         super().__init__()
-        self.first = nn.Linear(3, hidden_dim)
+        self.first = nn.Linear(hb.GRID_FEATURES, hidden_dim)
         self.layers = nn.ModuleList(MPNNLayer(hidden_dim) for _ in range(num_layers))
         self.norms = nn.ModuleList(nn.BatchNorm1d(hidden_dim) for _ in range(num_layers))
         self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
@@ -110,13 +110,13 @@ class HexGridGNN(nn.Module):
 
 
 class CNN(nn.Module):
-    """Convolutions over the 11x11 board. Input [B, NUM_CELLS, 3]."""
+    """Convolutions over the 11x11 board. Input [B, NUM_CELLS, GRID_FEATURES]."""
 
     graph_input = False
 
     def __init__(self, hidden_dim=128, num_layers=9):
         super().__init__()
-        convs = [nn.Conv2d(3, hidden_dim, kernel_size=5, padding=2)]
+        convs = [nn.Conv2d(hb.GRID_FEATURES, hidden_dim, kernel_size=5, padding=2)]
         convs += [nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1) for _ in range(num_layers - 1)]
         self.convs = nn.ModuleList(convs)
         self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
@@ -124,8 +124,8 @@ class CNN(nn.Module):
 
     def forward(self, x):
         b = x.shape[0]
-        # [B, cells, 3] -> [B, 3, rows, cols]
-        h = x.transpose(1, 2).reshape(b, 3, hb.SIZE, hb.SIZE)
+        # [B, cells, features] -> [B, features, rows, cols]
+        h = x.transpose(1, 2).reshape(b, x.shape[-1], hb.SIZE, hb.SIZE)
         for conv in self.convs:
             h = F.relu(conv(h))
         # [B, H, rows, cols] -> [B, cells, H]

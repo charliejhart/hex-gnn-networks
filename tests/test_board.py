@@ -70,3 +70,16 @@ def test_shannon_graph_matches_notebook_construction():
         if any(len(e) == 1 for e in expected):  # the player has already connected L to R
             continue
         assert ours == expected
+
+
+def test_edge_features_break_the_transpose_symmetry():
+    import torch
+    from hexgnn import models as hm
+    torch.manual_seed(0)
+    model = hm.HexGridGNN(hidden_dim=16, num_layers=2).eval()
+    empty = hb.grid_features(torch.zeros(1, hb.NUM_CELLS, dtype=torch.long))
+    with torch.no_grad():
+        policy, _ = model(empty)
+    t = torch.as_tensor(hb.TRANSPOSE)
+    assert torch.equal(hb.grid_adjacency()[t][:, t], hb.grid_adjacency())
+    assert not torch.allclose(policy[0], policy[0][t], atol=1e-5)

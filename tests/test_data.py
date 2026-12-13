@@ -46,7 +46,7 @@ def test_split_keeps_games_whole(game_file):
 def test_collate_shapes(game_file):
     p = hd.parse_games(game_file, max_games=2)
     grid = hd.GridCollate(p)([0, 1, 2])
-    assert grid.x.shape == (3, hb.NUM_CELLS, 3) and grid.legal.shape == (3, hb.NUM_CELLS)
+    assert grid.x.shape == (3, hb.NUM_CELLS, hb.GRID_FEATURES) and grid.legal.shape == (3, hb.NUM_CELLS)
     graph = hd.GraphCollate(p)([0, 1, 2])
     assert graph.batch.max() == 2
     assert torch.allclose(torch.zeros(3).index_add_(0, graph.batch, graph.target), torch.ones(3))

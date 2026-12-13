@@ -6,8 +6,8 @@ networks on 11x11 Hex positions. Each model predicts the move MoHex would play
 
 | Model | Graph | Parameters |
 |---|---|---|
-| CNN | none: convolutions over the board, as a baseline | 1,256,706 |
-| HexGridGNN | the hexagonal grid | 734,978 |
+| CNN | none: convolutions over the board, as a baseline | 1,263,106 |
+| HexGridGNN | the hexagonal grid | 735,234 |
 | ShannonGNN | the Shannon graph of the position | 734,850 |
 | ShannonGNN-RNI | the Shannon graph, with 6 random features per node | 735,618 |
 | GraphSAGE | the Shannon graph, with GraphSAGE layers | 395,650 |
@@ -28,8 +28,11 @@ position. The games give 1,222,919 positions.
 
 Each position is stored from the view of the player to move. The player to
 move always connects column a to column k. White does this already. For Black,
-the board is transposed. `hexgnn/board.py` defines this encoding, and
-gnn-neurobenzene uses the same one.
+the board is transposed. The grid models also get two features per cell: on
+the edges of the player to move, and on the opponent's edges. Transposing the
+board maps the hex grid graph onto itself, so without these features
+HexGridGNN could not tell the two pairs of edges apart. `hexgnn/board.py`
+defines this encoding, and gnn-neurobenzene uses the same one.
 
 ## Use
 
@@ -67,7 +70,8 @@ The dissertation used a Colab notebook, which is in the git history (commit
 - Policy accuracy for the CNN and HexGridGNN took the softmax over the batch
   instead of over the board.
 - The CNN and HexGridGNN inputs did not say which pair of edges the player to
-  move connects. The Shannon graph carries this through its edge nodes.
+  move connects. The Shannon graph carries this through its edge nodes. The
+  grid models now get the transposed board and the two edge features.
 - The Shannon models' pooling took the sum three times, instead of the sum,
   maximum and mean.
 
