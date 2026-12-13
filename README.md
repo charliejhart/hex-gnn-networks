@@ -2,19 +2,28 @@
 
 This repository is part of my Oxford master's project (2024). It trains neural
 networks on 11x11 Hex positions. Each model predicts the move MoHex would play
-(policy) and the winner of the game (value). The project compares five models:
+(policy) and the winner of the game (value). The project compares these models:
 
 | Model | Graph | Parameters |
 |---|---|---|
-| CNN | none: convolutions over the board, as a baseline | 1,263,106 |
+| CNN | none: the dissertation's plain CNN | 1,263,106 |
+| ResCNN | none: a residual CNN with batch norm and hex-shaped kernels | 611,650 |
 | HexGridGNN | the hexagonal grid | 735,234 |
 | ShannonGNN | the Shannon graph of the position | 734,850 |
 | ShannonGNN-RNI | the Shannon graph, with 6 random features per node | 735,618 |
-| GraphSAGE | the Shannon graph, with GraphSAGE layers | 395,650 |
+| GraphSAGE | the Shannon graph, with GraphSAGE layers | 398,210 |
 
 The Shannon graph contracts the stones of the player to move and deletes the
 opponent's stones. Two extra nodes stand for the edges that the player to move
 must connect.
+
+ResCNN is not from the dissertation. It follows the usual design for Hex
+networks, so that the GNNs are compared with a strong CNN. Its 3x3 kernels
+cover only a cell and its six neighbours.
+
+The GNNs have residual connections: each layer adds its output to its input.
+The dissertation's GNNs had none, and its GraphSAGE had no batch norm.
+`--dissertation` trains those versions.
 
 [gnn-neurobenzene](https://github.com/charliejhart/gnn-neurobenzene) runs a
 trained HexGridGNN inside MoHex's search.
@@ -46,15 +55,42 @@ python -m hexgnn.report runs/*
 python -m hexgnn.export runs/hexgrid/best.pt model.pt  # for gnn-neurobenzene
 ```
 
-`--model` takes `cnn`, `hexgrid`, `shannon`, `shannon-rni` or `sage`.
+`--model` takes `cnn`, `rescnn`, `hexgrid`, `shannon`, `shannon-rni` or
+`sage`. To train every model, with and without the dissertation's settings:
+
+```sh
+for m in cnn rescnn hexgrid shannon shannon-rni sage; do
+  python -m hexgnn.train --model $m --out runs/$m
+done
+for m in hexgrid shannon shannon-rni sage; do
+  python -m hexgnn.train --model $m --dissertation --out runs/$m-dissertation
+done
+python -m hexgnn.report runs/*
+```
 
 Training splits the games 80/10/10 into training, validation and test sets.
 All positions from one game go to the same set, and every model uses the same
 split. Training stops after 10 epochs without a lower validation loss. The
 epoch with the lowest validation loss is then evaluated once on the test set.
 
-Policy accuracy is how often the model's top move is MoHex's most likely move.
-Value accuracy is how often the sign of the predicted value matches the result.
+The grid models' training positions are rotated by 180 degrees at random.
+This rotation is a symmetry of Hex that keeps each player's edges. It adds
+data for the CNNs. The GNNs already give the same answer for both
+orientations.
+
+The report gives, for the test set:
+
+- top-1 and top-3 accuracy: how often MoHex's most likely move is the model's
+  first choice, or among its first three
+- policy loss: cross-entropy against MoHex's move distribution
+- value accuracy (the sign of the predicted value matches the result) and
+  value mean squared error
+- top-1 accuracy by stage of the game: 1-14, 15-29 and 30 or more stones
+- the time for one forward pass on one position, which limits how fast MoHex
+  can search
+
+In evaluation, ShannonGNN-RNI draws its random features from a fixed seed, so
+a position always gets the same output.
 
 ## Changes from the dissertation code
 

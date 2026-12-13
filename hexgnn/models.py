@@ -84,33 +84,55 @@ class _ValueHead(nn.Module):
         return torch.tanh(self.net(pooled)).squeeze(-1)
 
 
+def _message_passing(h, layers, norms, graph, residual):
+    for i, (layer, norm) in enumerate(zip(layers, norms)):
+        out = norm(layer(h, graph))
+        if i < len(layers) - 1:
+            out = F.relu(out)
+        h = h + out if residual else out
+    return h
+
+
+class _LastDimNorm(nn.Module):
+    """BatchNorm1d over the last dimension of a tensor of any rank."""
+
+    def __init__(self, dim):
+        super().__init__()
+        self.norm = nn.BatchNorm1d(dim)
+
+    def forward(self, h):
+        return _norm_last(self.norm, h)
+
+
 class HexGridGNN(nn.Module):
-    """Message passing on the fixed hex grid. Input [B, NUM_CELLS, GRID_FEATURES]."""
+    """Message passing on the fixed hex grid. Input [B, NUM_CELLS, GRID_FEATURES].
+
+    residual=True adds each layer's output to its input. The dissertation
+    used residual=False.
+    """
 
     graph_input = False
 
-    def __init__(self, hidden_dim=128, num_layers=10):
+    def __init__(self, hidden_dim=128, num_layers=10, residual=True):
         super().__init__()
+        self.residual = residual
         self.first = nn.Linear(hb.GRID_FEATURES, hidden_dim)
         self.layers = nn.ModuleList(MPNNLayer(hidden_dim) for _ in range(num_layers))
-        self.norms = nn.ModuleList(nn.BatchNorm1d(hidden_dim) for _ in range(num_layers))
+        self.norms = nn.ModuleList(_LastDimNorm(hidden_dim) for _ in range(num_layers))
         self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
         self.value = _ValueHead(hidden_dim)
         self.register_buffer("adjacency", hb.grid_adjacency(), persistent=False)
 
     def forward(self, x, adjacency=None):
         adjacency = self.adjacency if adjacency is None else adjacency
-        h = self.first(x)
-        for i, (layer, norm) in enumerate(zip(self.layers, self.norms)):
-            h = _norm_last(norm, layer(h, adjacency))
-            if i < len(self.layers) - 1:
-                h = F.relu(h)
+        h = _message_passing(self.first(x), self.layers, self.norms, adjacency, self.residual)
         pooled = torch.cat([h.sum(1), h.max(1).values, h.mean(1)], dim=-1)
         return self.policy(h).squeeze(-1), self.value(pooled)
 
 
 class CNN(nn.Module):
-    """Convolutions over the 11x11 board. Input [B, NUM_CELLS, GRID_FEATURES]."""
+    """The dissertation's CNN: plain convolutions over the 11x11 board.
+    Input [B, NUM_CELLS, GRID_FEATURES]."""
 
     graph_input = False
 
@@ -123,15 +145,67 @@ class CNN(nn.Module):
         self.value = _ValueHead(hidden_dim)
 
     def forward(self, x):
-        b = x.shape[0]
-        # [B, cells, features] -> [B, features, rows, cols]
-        h = x.transpose(1, 2).reshape(b, x.shape[-1], hb.SIZE, hb.SIZE)
+        h = _to_image(x)
         for conv in self.convs:
             h = F.relu(conv(h))
-        # [B, H, rows, cols] -> [B, cells, H]
-        h = h.flatten(2).transpose(1, 2)
-        pooled = torch.cat([h.sum(1), h.max(1).values, h.mean(1)], dim=-1)
-        return self.policy(h).squeeze(-1), self.value(pooled)
+        return _image_heads(self, h)
+
+
+def _to_image(x):
+    """[B, cells, features] -> [B, features, rows, cols]."""
+    return x.transpose(1, 2).reshape(x.shape[0], x.shape[-1], hb.SIZE, hb.SIZE)
+
+
+def _image_heads(model, h):
+    h = h.flatten(2).transpose(1, 2)  # [B, H, rows, cols] -> [B, cells, H]
+    pooled = torch.cat([h.sum(1), h.max(1).values, h.mean(1)], dim=-1)
+    return model.policy(h).squeeze(-1), model.value(pooled)
+
+
+class HexConv(nn.Conv2d):
+    """3x3 convolution restricted to a cell and its six hex neighbours.
+
+    In row/column coordinates the neighbours of (r, c) are (r, c +- 1),
+    (r +- 1, c), (r - 1, c + 1) and (r + 1, c - 1), so the kernel's
+    (-1, -1) and (+1, +1) corners are always zero.
+    """
+
+    def __init__(self, in_channels, out_channels):
+        super().__init__(in_channels, out_channels, kernel_size=3, padding=1, bias=False)
+        mask = torch.ones(3, 3)
+        mask[0, 0] = mask[2, 2] = 0
+        self.register_buffer("mask", mask, persistent=False)
+
+    def forward(self, x):
+        return F.conv2d(x, self.weight * self.mask, None, padding=1)
+
+
+class _ResBlock(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.conv1, self.norm1 = HexConv(dim, dim), nn.BatchNorm2d(dim)
+        self.conv2, self.norm2 = HexConv(dim, dim), nn.BatchNorm2d(dim)
+
+    def forward(self, x):
+        h = F.relu(self.norm1(self.conv1(x)))
+        return F.relu(x + self.norm2(self.conv2(h)))
+
+
+class ResCNN(nn.Module):
+    """A residual CNN with batch norm and hex-shaped kernels, the usual design
+    for Hex networks. Input [B, NUM_CELLS, GRID_FEATURES]."""
+
+    graph_input = False
+
+    def __init__(self, hidden_dim=64, num_blocks=8):
+        super().__init__()
+        self.stem = nn.Sequential(HexConv(hb.GRID_FEATURES, hidden_dim), nn.BatchNorm2d(hidden_dim), nn.ReLU())
+        self.blocks = nn.Sequential(*(_ResBlock(hidden_dim) for _ in range(num_blocks)))
+        self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
+        self.value = _ValueHead(hidden_dim)
+
+    def forward(self, x):
+        return _image_heads(self, self.blocks(self.stem(_to_image(x))))
 
 
 def _pool_graphs(h, batch, num_graphs):
@@ -148,14 +222,18 @@ class ShannonGNN(nn.Module):
     """Message passing on the Shannon graph of the position.
 
     layer is "mpnn" or "sage". random_dims > 0 adds that many random features
-    to each node (random node initialisation, RNI).
+    to each node (random node initialisation, RNI). In training the features
+    are drawn afresh each time. In evaluation they come from a fixed seed, so
+    the same position always gets the same output.
     """
 
     graph_input = True
 
-    def __init__(self, hidden_dim=128, num_layers=10, layer="mpnn", random_dims=0, batch_norm=True):
+    def __init__(self, hidden_dim=128, num_layers=10, layer="mpnn", random_dims=0,
+                 batch_norm=True, residual=True):
         super().__init__()
         self.random_dims = random_dims
+        self.residual = residual
         self.first = nn.Linear(2 + random_dims, hidden_dim)
         make = MPNNLayer if layer == "mpnn" else SAGELayer
         self.layers = nn.ModuleList(make(hidden_dim) for _ in range(num_layers))
@@ -166,28 +244,36 @@ class ShannonGNN(nn.Module):
 
     def forward(self, x, edge_index, batch, num_graphs):
         if self.random_dims:
-            x = torch.cat([x, torch.randn(x.shape[0], self.random_dims, device=x.device)], dim=-1)
-        h = self.first(x)
-        for i, (layer, norm) in enumerate(zip(self.layers, self.norms)):
-            h = norm(layer(h, edge_index))
-            if i < len(self.layers) - 1:
-                h = F.relu(h)
+            if self.training:
+                noise = torch.randn(x.shape[0], self.random_dims, device=x.device)
+            else:
+                generator = torch.Generator().manual_seed(0)
+                noise = torch.randn(x.shape[0], self.random_dims, generator=generator).to(x.device)
+            x = torch.cat([x, noise], dim=-1)
+        h = _message_passing(self.first(x), self.layers, self.norms, edge_index, self.residual)
         return self.policy(h).squeeze(-1), self.value(_pool_graphs(h, batch, num_graphs))
 
 
-def build(name):
-    """The five configurations from the dissertation."""
+def build(name, dissertation=False):
+    """Build a model by name.
+
+    dissertation=True gives the configurations from the dissertation: no
+    residual connections, and no batch norm in GraphSAGE.
+    """
+    residual = not dissertation
     if name == "cnn":
         return CNN()
+    if name == "rescnn":
+        return ResCNN()
     if name == "hexgrid":
-        return HexGridGNN()
+        return HexGridGNN(residual=residual)
     if name == "shannon":
-        return ShannonGNN()
+        return ShannonGNN(residual=residual)
     if name == "shannon-rni":
-        return ShannonGNN(random_dims=6)
+        return ShannonGNN(random_dims=6, residual=residual)
     if name == "sage":
-        return ShannonGNN(layer="sage", batch_norm=False)
+        return ShannonGNN(layer="sage", batch_norm=not dissertation, residual=residual)
     raise ValueError(f"unknown model {name!r}")
 
 
-MODEL_NAMES = ("cnn", "hexgrid", "shannon", "shannon-rni", "sage")
+MODEL_NAMES = ("cnn", "rescnn", "hexgrid", "shannon", "shannon-rni", "sage")

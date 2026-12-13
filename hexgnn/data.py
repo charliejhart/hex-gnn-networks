@@ -150,15 +150,29 @@ class GraphBatch:
 
 
 class GridCollate:
-    def __init__(self, positions):
+    """Batches positions for the grid models.
+
+    rotate=True rotates each position by 180 degrees with probability 1/2.
+    The rotation is a symmetry of Hex that keeps each player's edges, so it
+    doubles the training data for the CNNs. The grid GNN gives the same
+    output either way, because the rotation maps the grid graph onto itself.
+    """
+
+    def __init__(self, positions, rotate=False):
         self.positions = positions
+        self.rotate = rotate
 
     def __call__(self, indices):
         p = self.positions
         boards = torch.as_tensor(p.boards[indices], dtype=torch.long)
+        target = torch.as_tensor(np.stack([p.policy(i) for i in indices]))
+        if self.rotate:
+            flip = torch.rand(len(indices)) < 0.5
+            boards[flip] = boards[flip].flip(-1)
+            target[flip] = target[flip].flip(-1)
         return GridBatch(
             x=hb.grid_features(boards),
-            target=torch.as_tensor(np.stack([p.policy(i) for i in indices])),
+            target=target,
             legal=boards == hb.EMPTY,
             value=torch.as_tensor(p.values[indices]),
         )
