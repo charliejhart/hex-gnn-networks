@@ -73,6 +73,11 @@ All positions from one game go to the same set, and every model uses the same
 split. Training stops after 10 epochs without a lower validation loss. The
 epoch with the lowest validation loss is then evaluated once on the test set.
 
+With the default batch of 1,024 positions, training needs about 7 GB of GPU
+memory for HexGridGNN and about 9 GB for the Shannon models. On a GPU with
+8 GB or less, pass `--batch-size 512` to every run, so that all models are
+trained the same way.
+
 The grid models' training positions are rotated by 180 degrees at random.
 This rotation is a symmetry of Hex that keeps each player's edges. It adds
 data for the CNNs. The GNNs already give the same answer for both
