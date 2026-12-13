@@ -1,0 +1,18 @@
+[project]
+name = "hexgnn"
+version = "0.2.0"
+description = "Graph neural networks for 11x11 Hex, trained on MoHex self-play games"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = ["numpy", "torch>=2.1"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["hexgnn"]
