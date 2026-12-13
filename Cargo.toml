@@ -1,0 +1,27 @@
+[package]
+name = "hex-selfplay"
+version = "0.1.0"
+edition = "2021"
+description = "A Hex self-play engine: bitboard rules, Shannon graphs and batched MCTS, with networks run through libtorch"
+license = "MIT"
+repository = "https://github.com/charliejhart/hex-selfplay"
+
+[features]
+default = []
+# The self-play binary and the libtorch evaluator. Needs libtorch: see README.
+torch = ["dep:tch"]
+
+[dependencies]
+rand = { version = "0.8", features = ["small_rng"] }
+rand_distr = "0.4"
+rayon = "1"
+tch = { version = "0.24", optional = true }
+
+[[bin]]
+name = "hex-selfplay"
+path = "src/main.rs"
+required-features = ["torch"]
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,122 @@
+mod common;
+
+use hex_selfplay::board::*;
+use hex_selfplay::mcts::*;
+
+fn quiet(simulations: u32) -> Config {
+    Config { simulations, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_fraction: 0.0, temperature_moves: 0 }
+}
+
+fn best(visits: &[(usize, u32)]) -> usize {
+    visits.iter().max_by_key(|v| v.1).unwrap().0
+}
+
+#[test]
+fn search_finds_a_winning_move_with_a_uniform_network() {
+    // White holds row 2 except one cell; any other move loses the race.
+    let size = 5;
+    let mut board = Board::new(size);
+    let white = [10, 11, 12, 14];
+    let black = [0, 1, 3, 20];
+    for (w, b) in white.iter().zip(black) {
+        board.play(*w);
+        board.play(b);
+    }
+    let visits = search(&board, &quiet(400), &mut Uniform).unwrap();
+    assert_eq!(best(&visits), 13);
+}
+
+#[test]
+fn search_blocks_the_opponents_winning_move() {
+    // White holds row 2 except cell 13, which is White's only winning move.
+    // Black (to move) must block it.
+    let size = 5;
+    let mut board = Board::new(size);
+    for (w, b) in [10, 11, 12].iter().zip([0, 4, 24]) {
+        board.play(*w);
+        board.play(b);
+    }
+    board.play(14);
+    assert_eq!(board.to_play(), Colour::Black);
+    let visits = search(&board, &quiet(800), &mut Uniform).unwrap();
+    assert_eq!(best(&visits), 13);
+}
+
+/// Puts all its prior on one canonical cell, if empty.
+struct Prefers(usize);
+
+impl Evaluator for Prefers {
+    fn evaluate(&mut self, positions: &[Position], logits: &mut Vec<f32>, values: &mut Vec<f32>) -> Result<(), Error> {
+        let cells = positions[0].geometry().cells;
+        logits.clear();
+        logits.resize(positions.len() * cells, 0.0);
+        for k in 0..positions.len() {
+            logits[k * cells + self.0] = 50.0;
+        }
+        values.clear();
+        values.resize(positions.len(), 0.0);
+        Ok(())
+    }
+}
+
+#[test]
+fn network_policy_is_read_in_the_canonical_frame() {
+    let size = 5;
+    let canonical = 7; // row 1, col 2
+    let mut board = Board::new(size);
+    assert_eq!(best(&search(&board, &quiet(2), &mut Prefers(canonical)).unwrap()), 7);
+    board.play(0);
+    // Black to move: canonical cell 7 is real cell 11 (row 2, col 1).
+    assert_eq!(best(&search(&board, &quiet(2), &mut Prefers(canonical)).unwrap()), 11);
+}
+
+#[test]
+fn self_play_samples_are_consistent() {
+    let size = 5;
+    let config = Config { temperature_moves: 4, ..quiet(16) };
+    let mut sp = SelfPlay::new(size, Config { dirichlet_fraction: 0.25, ..config }, 8, 20, 3);
+    while sp.step(&mut Uniform).unwrap() {}
+    assert_eq!(sp.games_finished, 20);
+    let r = sp.take_records();
+    let cells = size * size;
+    assert_eq!(r.boards.len(), r.len() * cells);
+    assert_eq!(r.policies.len(), r.len() * cells);
+
+    let mut games = 0;
+    for i in 0..r.len() {
+        let board = &r.boards[i * cells..(i + 1) * cells];
+        let policy = &r.policies[i * cells..(i + 1) * cells];
+        assert!((policy.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        for c in 0..cells {
+            if board[c] != EMPTY {
+                assert_eq!(policy[c], 0.0, "policy on an occupied cell");
+            }
+        }
+        // Stone counts restart at 0 with each game. Consecutive samples in a
+        // game alternate players, so their values alternate too.
+        let stones = board.iter().filter(|&&v| v != EMPTY).count();
+        if stones == 0 {
+            games += 1;
+        } else {
+            assert_eq!(r.values[i], -r.values[i - 1]);
+        }
+        assert!(r.values[i] == 1.0 || r.values[i] == -1.0);
+    }
+    assert_eq!(games, 20);
+}
+
+#[test]
+fn last_mover_wins_each_game() {
+    // In each game's last sample the player to move makes the winning move.
+    let size = 4;
+    let mut sp = SelfPlay::new(size, quiet(8), 4, 10, 9);
+    while sp.step(&mut Uniform).unwrap() {}
+    let r = sp.take_records();
+    let cells = size * size;
+    for i in 0..r.len() {
+        let next_is_new_game = i + 1 == r.len() || r.boards[(i + 1) * cells..(i + 2) * cells].iter().all(|&v| v == 0);
+        if next_is_new_game {
+            assert_eq!(r.values[i], 1.0);
+        }
+    }
+}
