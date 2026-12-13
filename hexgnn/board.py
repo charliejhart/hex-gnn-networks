@@ -7,7 +7,13 @@ Positions are stored in a canonical form, from the view of the player to move:
 the player to move always connects column a to column k. When Black is to move,
 the board is transposed (row and column swapped), which maps Black's edges onto
 White's. Cell values are EMPTY, TO_PLAY and OPPONENT.
+
+The MoHex data is 11x11. The functions that take a board work out its size
+from its length, so self-play on smaller boards uses the same code.
 """
+
+import math
+from functools import lru_cache
 
 import numpy as np
 import torch
@@ -32,24 +38,37 @@ def parse_cell(name):
     return int(name[1:]) - 1, ord(name[0]) - ord("a")
 
 
-def neighbours(index):
-    row, col = divmod(index, SIZE)
+def neighbours(index, size=SIZE):
+    row, col = divmod(index, size)
     for dr, dc in _NEIGHBOUR_OFFSETS:
         r, c = row + dr, col + dc
-        if 0 <= r < SIZE and 0 <= c < SIZE:
-            yield cell_index(r, c)
+        if 0 <= r < size and 0 <= c < size:
+            yield r * size + c
 
 
-NEIGHBOURS = [tuple(neighbours(i)) for i in range(NUM_CELLS)]
+@lru_cache(maxsize=None)
+def neighbour_table(size=SIZE):
+    return tuple(tuple(neighbours(i, size)) for i in range(size * size))
+
+
+NEIGHBOURS = neighbour_table(SIZE)
+
+
+def board_size(cells):
+    """Board size from a number of cells."""
+    size = math.isqrt(cells)
+    if size * size != cells:
+        raise ValueError(f"{cells} cells is not a square board")
+    return size
 
 # Cell index after transposing the board.
 TRANSPOSE = np.array([cell_index(c, r) for r in range(SIZE) for c in range(SIZE)])
 
 
-def grid_adjacency():
-    """Dense [NUM_CELLS, NUM_CELLS] adjacency matrix of the hex grid."""
-    adj = torch.zeros(NUM_CELLS, NUM_CELLS)
-    for i, ns in enumerate(NEIGHBOURS):
+def grid_adjacency(size=SIZE):
+    """Dense [cells, cells] adjacency matrix of the hex grid."""
+    adj = torch.zeros(size * size, size * size)
+    for i, ns in enumerate(neighbour_table(size)):
         adj[i, list(ns)] = 1.0
     return adj
 
@@ -59,18 +78,19 @@ def canonical_index(index, to_play):
     return int(TRANSPOSE[index]) if to_play == "B" else index
 
 
-def _edge_features():
-    """[NUM_CELLS, 2]: on the edges of the player to move (columns a and k),
-    and on the opponent's edges (rows 1 and 11)."""
-    f = torch.zeros(NUM_CELLS, 2)
-    for i in range(NUM_CELLS):
-        row, col = divmod(i, SIZE)
-        f[i, 0] = float(col in (0, SIZE - 1))
-        f[i, 1] = float(row in (0, SIZE - 1))
+@lru_cache(maxsize=None)
+def edge_features(size=SIZE):
+    """[cells, 2]: on the edges of the player to move (first and last column),
+    and on the opponent's edges (first and last row)."""
+    f = torch.zeros(size * size, 2)
+    for i in range(size * size):
+        row, col = divmod(i, size)
+        f[i, 0] = float(col in (0, size - 1))
+        f[i, 1] = float(row in (0, size - 1))
     return f
 
 
-EDGE_FEATURES = _edge_features()
+EDGE_FEATURES = edge_features(SIZE)
 
 # Features per cell for the grid models: empty, player to move, opponent,
 # on the mover's edge, on the opponent's edge. Transposing the board maps the
@@ -85,9 +105,9 @@ def one_hot(board):
 
 
 def grid_features(board):
-    """[..., NUM_CELLS] int board -> [..., NUM_CELLS, GRID_FEATURES]."""
+    """[..., cells] int board -> [..., cells, GRID_FEATURES]."""
     stones = one_hot(board)
-    edges = EDGE_FEATURES.expand(*stones.shape[:-1], 2)
+    edges = edge_features(board_size(stones.shape[-2])).expand(*stones.shape[:-1], 2)
     return torch.cat([stones, edges], dim=-1)
 
 
@@ -104,7 +124,9 @@ def shannon_graph(board):
     tensor with both directions of each edge.
     """
     board = np.asarray(board)
-    cells = [i for i in range(NUM_CELLS) if board[i] == EMPTY]
+    size = board_size(len(board))
+    table = neighbour_table(size)
+    cells = [i for i in range(len(board)) if board[i] == EMPTY]
     node_of = {cell: n for n, cell in enumerate(cells)}
     left = len(cells) + LEFT_EDGE
     right = len(cells) + RIGHT_EDGE
@@ -119,37 +141,37 @@ def shannon_graph(board):
 
     # Empty cells next to each other, and empty cells on the player's edges.
     for cell in cells:
-        for n in NEIGHBOURS[cell]:
+        for n in table[cell]:
             if board[n] == EMPTY and n > cell:
                 edges.add((node_of[cell], node_of[n]))
-        col = cell % SIZE
+        col = cell % size
         if col == 0:
             edges.add(tuple(sorted((node_of[cell], left))))
-        if col == SIZE - 1:
+        if col == size - 1:
             edges.add(tuple(sorted((node_of[cell], right))))
 
     # Each group of the player's stones joins everything around it.
     seen = set()
-    for start in range(NUM_CELLS):
+    for start in range(len(board)):
         if board[start] != TO_PLAY or start in seen:
             continue
         group, stack = {start}, [start]
         seen.add(start)
         while stack:
-            for n in NEIGHBOURS[stack.pop()]:
+            for n in table[stack.pop()]:
                 if board[n] == TO_PLAY and n not in seen:
                     seen.add(n)
                     group.add(n)
                     stack.append(n)
         around = set()
         for stone in group:
-            for n in NEIGHBOURS[stone]:
+            for n in table[stone]:
                 if board[n] == EMPTY:
                     around.add(node_of[n])
-            col = stone % SIZE
+            col = stone % size
             if col == 0:
                 around.add(left)
-            if col == SIZE - 1:
+            if col == size - 1:
                 around.add(right)
         connect(around)
 

@@ -26,7 +26,8 @@ The dissertation's GNNs had none, and its GraphSAGE had no batch norm.
 `--dissertation` trains those versions.
 
 [gnn-neurobenzene](https://github.com/charliejhart/gnn-neurobenzene) runs a
-trained HexGridGNN inside MoHex's search.
+trained HexGridGNN inside MoHex's search. `hexgnn.selfplay` trains the same
+models by self-play on boards up to 11x11 (see Self-play below).
 
 ## Data
 
@@ -96,6 +97,31 @@ The report gives, for the test set:
 
 In evaluation, ShannonGNN-RNI draws its random features from a fixed seed, so
 a position always gets the same output.
+
+## Self-play
+
+`hexgnn.selfplay` trains a model by self-play instead of on MoHex's games. The
+games are played by [hex-selfplay](https://github.com/charliejhart/hex-selfplay),
+a Rust engine that runs the search and calls the network through libtorch.
+Each generation does three things:
+
+1. It exports the current network as TorchScript.
+2. It runs the engine, which plays `--games` games with that network.
+3. It trains for `--steps` batches on the newest `--window` positions.
+
+```sh
+python -m hexgnn.selfplay --model rescnn --size 9 \
+    --engine ../hex-selfplay/target/release/hex-selfplay --out runs/selfplay-rescnn
+```
+
+The board size can be anything from 1 to 11. The models' weights do not depend
+on the board size. So a network trained on MoHex's 11x11 games can start
+self-play on 9x9 with `--init runs/rescnn/best.pt`, and a network trained on
+9x9 can be tested on 11x11. ShannonGNN-RNI is not supported, because its random
+features cannot be exported.
+
+The engine and PyTorch must use the same libtorch version. The engine's README
+explains how to build it against the PyTorch install.
 
 ## Changes from the dissertation code
 

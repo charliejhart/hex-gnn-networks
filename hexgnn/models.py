@@ -105,7 +105,8 @@ class _LastDimNorm(nn.Module):
 
 
 class HexGridGNN(nn.Module):
-    """Message passing on the fixed hex grid. Input [B, NUM_CELLS, GRID_FEATURES].
+    """Message passing on the fixed hex grid. Input [B, cells, GRID_FEATURES].
+    The weights do not depend on the board size; size sets the default grid.
 
     residual=True adds each layer's output to its input. The dissertation
     used residual=False.
@@ -113,7 +114,7 @@ class HexGridGNN(nn.Module):
 
     graph_input = False
 
-    def __init__(self, hidden_dim=128, num_layers=10, residual=True):
+    def __init__(self, hidden_dim=128, num_layers=10, residual=True, size=hb.SIZE):
         super().__init__()
         self.residual = residual
         self.first = nn.Linear(hb.GRID_FEATURES, hidden_dim)
@@ -121,7 +122,7 @@ class HexGridGNN(nn.Module):
         self.norms = nn.ModuleList(_LastDimNorm(hidden_dim) for _ in range(num_layers))
         self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
         self.value = _ValueHead(hidden_dim)
-        self.register_buffer("adjacency", hb.grid_adjacency(), persistent=False)
+        self.register_buffer("adjacency", hb.grid_adjacency(size), persistent=False)
 
     def forward(self, x, adjacency=None):
         adjacency = self.adjacency if adjacency is None else adjacency
@@ -153,7 +154,8 @@ class CNN(nn.Module):
 
 def _to_image(x):
     """[B, cells, features] -> [B, features, rows, cols]."""
-    return x.transpose(1, 2).reshape(x.shape[0], x.shape[-1], hb.SIZE, hb.SIZE)
+    size = hb.board_size(x.shape[1])
+    return x.transpose(1, 2).reshape(x.shape[0], x.shape[-1], size, size)
 
 
 def _image_heads(model, h):
@@ -254,11 +256,12 @@ class ShannonGNN(nn.Module):
         return self.policy(h).squeeze(-1), self.value(_pool_graphs(h, batch, num_graphs))
 
 
-def build(name, dissertation=False):
+def build(name, dissertation=False, size=hb.SIZE):
     """Build a model by name.
 
     dissertation=True gives the configurations from the dissertation: no
-    residual connections, and no batch norm in GraphSAGE.
+    residual connections, and no batch norm in GraphSAGE. size is the board
+    size; only HexGridGNN needs it, for its grid.
     """
     residual = not dissertation
     if name == "cnn":
@@ -266,7 +269,7 @@ def build(name, dissertation=False):
     if name == "rescnn":
         return ResCNN()
     if name == "hexgrid":
-        return HexGridGNN(residual=residual)
+        return HexGridGNN(residual=residual, size=size)
     if name == "shannon":
         return ShannonGNN(residual=residual)
     if name == "shannon-rni":
