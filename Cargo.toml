@@ -2,6 +2,7 @@
 name = "hex-selfplay"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.95"
 description = "A Hex self-play engine: bitboard rules, Shannon graphs and batched MCTS, with networks run through libtorch"
 license = "MIT"
 repository = "https://github.com/charliejhart/hex-selfplay"
