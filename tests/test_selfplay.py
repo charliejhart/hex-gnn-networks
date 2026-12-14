@@ -9,11 +9,10 @@ from torch.utils.data import DataLoader
 from hexgnn import board as hb
 from hexgnn import models as hm
 from hexgnn import selfplay
-from hexgnn.data import GraphCollate, GridCollate
 from hexgnn.train import run_epoch
 
 SIZE = 5
-EXPORTABLE = ["cnn", "rescnn", "hexgrid", "shannon", "sage"]
+EXPORTABLE = list(hm.SELFPLAY_MODELS)
 
 
 def test_small_board_helpers():
@@ -37,7 +36,10 @@ def test_export_matches_the_model_at_another_batch_size(name, tmp_path):
     inputs = selfplay.example_inputs(model, SIZE, batch=7)  # traced with 3
     with torch.no_grad():
         policy, value = loaded(*inputs)
-        if model.graph_input:
+        kind = selfplay.input_kind(model)
+        if kind == "dual":
+            want_policy, want_value = model(inputs[0], (inputs[1], inputs[2]), inputs[3], 7)
+        elif kind == "graph":
             want_policy, want_value = model(*inputs[:3], 7)
         else:
             want_policy, want_value = model(*inputs)
@@ -47,14 +49,30 @@ def test_export_matches_the_model_at_another_batch_size(name, tmp_path):
 
 
 def write_chunk(directory, stem, n, rng):
+    """A chunk in the engine's format, with simple stand-in graphs."""
     directory.mkdir(parents=True, exist_ok=True)
     boards = rng.integers(0, 3, size=(n, SIZE * SIZE)).astype(np.uint8)
     boards[:, 0] = hb.EMPTY
-    policies = (boards == hb.EMPTY).astype(np.float32)
+    moves = (boards == hb.EMPTY) & (rng.random(boards.shape) < 0.7)
+    moves[:, 0] = True
+    policies = moves.astype(np.float32)
     policies /= policies.sum(1, keepdims=True)
     values = rng.choice([-1.0, 1.0], size=n).astype(np.float32)
+    nodes, edges, counts = [], [], []
+    for b in boards:
+        k = int((b == hb.EMPTY).sum())
+        kinds = [0] * k + [3, 3, 4, 4, 1]
+        nodes += [[kind, 2 if kind == 1 else 0] for kind in kinds]
+        m = len(kinds)
+        ring = [(j, (j + 1) % m, j % 2) for j in range(m)]
+        edges += [e for a, c, t in ring for e in ((a, c, t), (c, a, t))]
+        counts.append([m, 2 * m])
     np.save(directory / f"{stem}.boards.npy", boards)
     np.save(directory / f"{stem}.policies.npy", policies)
+    np.save(directory / f"{stem}.moves.npy", moves.astype(np.uint8))
+    np.save(directory / f"{stem}.graph_nodes.npy", np.array(nodes, np.uint8))
+    np.save(directory / f"{stem}.graph_edges.npy", np.array(edges, np.int16))
+    np.save(directory / f"{stem}.graph_counts.npy", np.array(counts, np.int32))
     np.save(directory / f"{stem}.values.npy", values)
 
 
@@ -68,9 +86,13 @@ def test_load_recent_takes_the_newest_chunks_and_trains(tmp_path):
     positions = selfplay.load_recent(tmp_path, 1000)
     assert len(positions) == 100
 
-    for name in ("rescnn", "shannon"):
+    assert positions.graphs is not None and positions.graphs[2][-1] == len(positions.graphs[0])
+
+    for name in ("rescnn", "shannon", "dual"):
         model = hm.build(name, size=SIZE)
-        collate = GraphCollate(positions) if model.graph_input else GridCollate(positions, rotate=True)
+        collate = selfplay.collate_for(model, positions)
+        batch = collate(list(range(5)))
+        assert batch.legal.sum() == positions.moves[:5].sum()  # only searched moves are legal
         loader = DataLoader(range(len(positions)), batch_size=16, collate_fn=collate)
         optimiser = torch.optim.AdamW(model.parameters(), lr=1e-3)
         metrics = run_epoch(model, loader, torch.device("cpu"), optimiser)
@@ -78,7 +100,7 @@ def test_load_recent_takes_the_newest_chunks_and_trains(tmp_path):
 
 
 @pytest.mark.skipif("HEX_SELFPLAY" not in os.environ, reason="set HEX_SELFPLAY to the hex-selfplay binary")
-@pytest.mark.parametrize("name", ["rescnn", "shannon"])
+@pytest.mark.parametrize("name", ["rescnn", "shannon", "dual"])
 def test_two_generations_with_the_engine(name, tmp_path):
     args = ["--model", name, "--size", str(SIZE), "--engine", os.environ["HEX_SELFPLAY"], "--out", str(tmp_path),
             "--generations", "2", "--games", "8", "--simulations", "8", "--parallel", "4",

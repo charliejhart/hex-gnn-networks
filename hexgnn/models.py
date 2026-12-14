@@ -256,6 +256,56 @@ class ShannonGNN(nn.Module):
         return self.policy(h).squeeze(-1), self.value(_pool_graphs(h, batch, num_graphs))
 
 
+# Node features of a dual graph: a one-hot kind (empty cell, my group, their
+# group, my edge, their edge) and the group's stones divided by the cells.
+DUAL_FEATURES = 6
+
+
+class RelationalLayer(nn.Module):
+    """h_i' = MLP_self(h_i) + sum over edge types t of MLP_t(sum of h_j over
+    type-t neighbours j). graph is (edge_index, edge_type)."""
+
+    def __init__(self, dim, edge_types=2):
+        super().__init__()
+        self.self_mlp = NodeMLP(dim, dim, dim)
+        self.msg_mlps = nn.ModuleList(NodeMLP(dim, dim, dim) for _ in range(edge_types))
+
+    def forward(self, h, graph):
+        edge_index, edge_type = graph
+        out = self.self_mlp(h)
+        for t, mlp in enumerate(self.msg_mlps):
+            out = out + mlp(sum_neighbours(h, edge_index[:, edge_type == t]))
+        return out
+
+
+class DualGNN(nn.Module):
+    """Message passing on both players' Shannon graphs at once, with each
+    group of stones kept as one node (the engine's DualGraph). Edges of type
+    0 form the graph of the player to move, type 1 the opponent's.
+
+    Self-play only: its inputs come from the hex-selfplay engine. forward
+    takes x [nodes, DUAL_FEATURES], graph = (edge_index [2, E], edge_type
+    [E]), batch [nodes] and the number of graphs. The policy is read for the
+    empty-cell nodes, which come first in each graph.
+    """
+
+    graph_input = True
+    dual = True
+
+    def __init__(self, hidden_dim=128, num_layers=10, residual=True):
+        super().__init__()
+        self.residual = residual
+        self.first = nn.Linear(DUAL_FEATURES, hidden_dim)
+        self.layers = nn.ModuleList(RelationalLayer(hidden_dim) for _ in range(num_layers))
+        self.norms = nn.ModuleList(nn.BatchNorm1d(hidden_dim) for _ in range(num_layers))
+        self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
+        self.value = _ValueHead(hidden_dim)
+
+    def forward(self, x, graph, batch, num_graphs):
+        h = _message_passing(self.first(x), self.layers, self.norms, graph, self.residual)
+        return self.policy(h).squeeze(-1), self.value(_pool_graphs(h, batch, num_graphs))
+
+
 def build(name, dissertation=False, size=hb.SIZE):
     """Build a model by name.
 
@@ -276,7 +326,13 @@ def build(name, dissertation=False, size=hb.SIZE):
         return ShannonGNN(random_dims=6, residual=residual)
     if name == "sage":
         return ShannonGNN(layer="sage", batch_norm=not dissertation, residual=residual)
+    if name == "dual":
+        return DualGNN(residual=residual)
     raise ValueError(f"unknown model {name!r}")
 
 
 MODEL_NAMES = ("cnn", "rescnn", "hexgrid", "shannon", "shannon-rni", "sage")
+
+# Models that self-play can train. DualGNN needs the engine's graphs, so it
+# cannot train on the MoHex games; RNI cannot be exported.
+SELFPLAY_MODELS = ("cnn", "rescnn", "hexgrid", "shannon", "sage", "dual")

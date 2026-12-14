@@ -114,6 +114,18 @@ python -m hexgnn.selfplay --model rescnn --size 9 \
     --engine ../hex-selfplay/target/release/hex-selfplay --out runs/selfplay-rescnn
 ```
 
+By default the engine fills in dead and captured cells and searches only
+undominated moves (`--no-analysis` turns this off). Each sample holds the
+filled-in board the network saw and the moves the search considered.
+Training masks the policy to those moves.
+
+`--model dual` trains DualGNN, which exists only for self-play. Its input
+holds both players' Shannon graphs on one set of nodes, with each group of
+stones kept as one node instead of a clique. Each layer passes messages
+separately along the two graphs. The engine writes each sample's graph, so
+training builds no graphs in Python. The engine's README describes the graph
+and the analysis.
+
 The board size can be anything from 1 to 11. The models' weights do not depend
 on the board size. So a network trained on MoHex's 11x11 games can start
 self-play on 9x9 with `--init runs/rescnn/best.pt`, and a network trained on
