@@ -1,22 +1,26 @@
 //! Plays self-play games with a TorchScript network and writes the samples,
-//! or plays two networks against each other.
+//! plays two networks against each other, or plays over GTP.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use hex_selfplay::board::Position;
+use hex_selfplay::gtp::Gtp;
 use hex_selfplay::mcts::{Config, Error, Evaluator, Match, SelfPlay, Uniform};
 use hex_selfplay::net::{Input, TorchNet};
 
 const USAGE: &str = "\
 Usage: hex-selfplay --out DIR [options]
        hex-selfplay --opponent PATH|uniform [options]
+       hex-selfplay gtp [options]
 
 Plays self-play games and writes training samples to DIR as .npy chunks.
 With --opponent, plays --model against the opponent instead and prints the
 result as one line of JSON, from --model's side. The games come in pairs
 that start from the same first move with the colours swapped, and neither
 side uses noise or chooses moves at random.
+With gtp, plays --model over GTP on standard input and output, for example
+against MoHex. Each move is one search of --simulations, without noise.
 
   --model PATH          TorchScript network (default: uniform priors, value 0)
   --input grid|graph|dual  the network's input kind (default grid)
@@ -40,6 +44,7 @@ side uses noise or chooses moves at random.
 ";
 
 struct Args {
+    gtp: bool,
     out: Option<PathBuf>,
     model: Option<PathBuf>,
     input: Input,
@@ -55,7 +60,11 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, Error> {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut raw: Vec<String> = std::env::args().skip(1).collect();
+    let gtp = raw.first().is_some_and(|a| a == "gtp");
+    if gtp {
+        raw.remove(0);
+    }
     if raw.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");
         std::process::exit(0);
@@ -116,6 +125,7 @@ fn parse_args() -> Result<Args, Error> {
         Some(other) => return Err(format!("--device must be cpu or cuda, not {other:?}").into()),
     };
     let args = Args {
+        gtp,
         out: take("out").map(PathBuf::from),
         model: take("model").map(PathBuf::from),
         input,
@@ -132,7 +142,7 @@ fn parse_args() -> Result<Args, Error> {
     if let Some(unknown) = pairs.keys().next() {
         return Err(format!("unknown option --{unknown}\n\n{USAGE}").into());
     }
-    if args.out.is_none() && args.opponent.is_none() {
+    if !args.gtp && args.out.is_none() && args.opponent.is_none() {
         return Err(format!("--out is required\n\n{USAGE}").into());
     }
     Ok(args)
@@ -229,6 +239,10 @@ fn restart_with_passive_openmp() -> Result<(), Error> {
 fn main() {
     let result = restart_with_passive_openmp().and_then(|()| parse_args()).and_then(|args| {
         let mut net = Net::load(args.model.as_ref(), args.input, args.device)?;
+        if args.gtp {
+            let mut gtp = Gtp::new(args.size, args.config.clone(), net);
+            return gtp.run(std::io::stdin().lock(), std::io::stdout().lock());
+        }
         match &args.opponent {
             None => self_play(&args, &mut net),
             Some(path) => {

@@ -7,11 +7,13 @@
 //! - [`mcts`]: PUCT search, run over many games at once so that network
 //!   evaluations go in batches.
 //! - [`records`]: training samples, written as NumPy `.npy` files.
+//! - [`gtp`]: a GTP interface, to play other programs such as MoHex.
 //! - `net` (feature `torch`): runs a TorchScript network through libtorch.
 
 pub mod analysis;
 pub mod board;
 pub mod graph;
+pub mod gtp;
 pub mod mcts;
 pub mod records;
 

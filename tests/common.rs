@@ -1,7 +1,8 @@
 //! Plain reference implementations to check the bitboard code against.
 #![allow(dead_code)]
 
-use hex_selfplay::board::{Board, Position};
+use hex_selfplay::board::{BitIter, Bits, Board, Colour, Position};
+use hex_selfplay::mcts::{Error, Evaluator, Uniform};
 use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
@@ -67,4 +68,34 @@ pub fn random_boards(size: usize, games: usize, seed: u64) -> Vec<Board> {
         }
     }
     out
+}
+
+/// Whether the player to move wins with perfect play, without the swap rule.
+pub fn wins(board: &Board, memo: &mut std::collections::HashMap<(Bits, Bits, bool), bool>) -> bool {
+    let key = (board.stones(Colour::White), board.stones(Colour::Black), board.to_play() == Colour::White);
+    if let Some(&w) = memo.get(&key) {
+        return w;
+    }
+    let w = BitIter(board.empty()).any(|c| {
+        let mut b = board.clone();
+        b.play(c);
+        b.winner().is_some() || !wins(&b, memo)
+    });
+    memo.insert(key, w);
+    w
+}
+
+/// Equal logits and the exact value of each position.
+pub struct Exact(pub std::collections::HashMap<(Bits, Bits, bool), bool>);
+
+impl Evaluator for Exact {
+    fn evaluate(&mut self, positions: &[Position], logits: &mut Vec<f32>, values: &mut Vec<f32>) -> Result<(), Error> {
+        Uniform.evaluate(positions, logits, values)?;
+        for (v, p) in values.iter_mut().zip(positions) {
+            // The player to move connects the columns, as White does.
+            let board = Board::from_stones(p.size as usize, p.mine, p.theirs, Colour::White);
+            *v = if wins(&board, &mut self.0) { 1.0 } else { -1.0 };
+        }
+        Ok(())
+    }
 }

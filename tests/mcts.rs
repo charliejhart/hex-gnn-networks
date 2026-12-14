@@ -1,5 +1,7 @@
 mod common;
 
+use common::{wins, Exact};
+
 use hex_selfplay::board::*;
 use hex_selfplay::mcts::*;
 
@@ -77,36 +79,6 @@ fn network_policy_is_read_in_the_canonical_frame() {
     board.play(0);
     // Black to move: canonical cell 7 is real cell 11 (row 2, col 1).
     assert_eq!(best(&search(&board, &quiet(2), &mut Prefers(canonical)).unwrap()), 11);
-}
-
-/// Whether the player to move wins with perfect play, without the swap rule.
-fn wins(board: &Board, memo: &mut std::collections::HashMap<(Bits, Bits, bool), bool>) -> bool {
-    let key = (board.stones(Colour::White), board.stones(Colour::Black), board.to_play() == Colour::White);
-    if let Some(&w) = memo.get(&key) {
-        return w;
-    }
-    let w = BitIter(board.empty()).any(|c| {
-        let mut b = board.clone();
-        b.play(c);
-        b.winner().is_some() || !wins(&b, memo)
-    });
-    memo.insert(key, w);
-    w
-}
-
-/// Equal logits and the exact value of each position.
-struct Exact(std::collections::HashMap<(Bits, Bits, bool), bool>);
-
-impl Evaluator for Exact {
-    fn evaluate(&mut self, positions: &[Position], logits: &mut Vec<f32>, values: &mut Vec<f32>) -> Result<(), Error> {
-        Uniform.evaluate(positions, logits, values)?;
-        for (v, p) in values.iter_mut().zip(positions) {
-            // The player to move connects the columns, as White does.
-            let board = Board::from_stones(p.size as usize, p.mine, p.theirs, Colour::White);
-            *v = if wins(&board, &mut self.0) { 1.0 } else { -1.0 };
-        }
-        Ok(())
-    }
 }
 
 #[test]

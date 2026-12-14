@@ -156,6 +156,18 @@ target/release/hex-selfplay --model gen-0010.pt --opponent gen-0000.pt --input g
 
 It prints one line of JSON from `--model`'s side, for example `{"games": 100, "wins": 71, "games_as_white": 50, "wins_as_white": 38}`. The games come in pairs that start from the same first move for White, with the colours swapped. The first moves are the cells in a random order. After that both sides play their most visited move, without noise. `--opponent uniform` plays against the search with uniform priors.
 
+To play another Hex program, such as MoHex, run the engine over GTP:
+
+```
+target/release/hex-selfplay gtp --model gen-0010.pt --input dual --simulations 800
+```
+
+It reads GTP commands on standard input and answers on standard output. It supports `boardsize`, `clear_board`, `play`, `genmove`, `undo`, `showboard` and the standard commands such as `name` and `list_commands`. Cells are named as in MoHex: a letter for the column and a number for the row. White connects the left and right edges, and Black the top and bottom. Either colour may move first. Each `genmove` runs one search of `--simulations` without noise and plays the most visited move.
+
+The swap move is `swap-pieces`, as in MoHex: the stones stay where they are, the players exchange colours, and the same colour moves next. The engine plays it only as the second move of a game, and only with `--swap on`. MoHex allows it only after `param_game allow_swap 1`.
+
+As a check, the 5x5 DualGNN network from the third run below played 10 games against MoHex with the swap rule, at 400 simulations a move against 1 second a move. A driver script chose the first move. Each first move was used twice, with the colours swapped. Every game finished with legal moves on both sides, and the swap was played in both directions. Both programs play 5x5 close to perfectly, so the second player won every pair, and the score was 5–5.
+
 Without `--model`, the engine uses a uniform network: equal priors and a value of 0. `--analysis off` turns off the inferior cell analysis, to measure what it adds. `--reuse off` discards the tree after each move. `--help` lists every option.
 
 ## A first check
@@ -179,5 +191,4 @@ A third run repeated the second with the swap rule, and played each new network 
 - The search takes one position per game per batch. It has no virtual loss, so the batch can't be larger than the number of games.
 - The analysis has no virtual-connection search (H-search). MoHex's version of it takes milliseconds per position, which would slow self-play too much.
 - The CPU and GPU take turns. By the estimate above, this should cost only a few per cent on a GPU.
-- There is no GTP interface yet, so the engine cannot play MoHex directly.
 - PyTorch 2.11 marks TorchScript as deprecated in favour of `torch.export`. libtorch still loads TorchScript files.
