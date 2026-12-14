@@ -1,11 +1,11 @@
 """Train a network by self-play with the hex-selfplay engine.
 
     python -m hexgnn.selfplay --model rescnn --size 9 \\
-        --engine ../hex-selfplay/target/release/hex-selfplay --out runs/selfplay-rescnn
+        --engine engine/target/release/hex-selfplay --out runs/selfplay-rescnn
 
 Each generation exports the current network as TorchScript, runs the engine
 to play games with it, and then trains on the most recent positions. The
-engine is https://github.com/charliejhart/hex-selfplay.
+engine is in engine/ in this repository.
 
 By default the engine fills in dead and captured cells and searches only
 undominated moves. Each sample holds the filled-in board the network saw and

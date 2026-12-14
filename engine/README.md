@@ -2,13 +2,13 @@
 
 A self-play engine for the board game Hex, written in Rust. It plays many games at once with Monte Carlo tree search (MCTS). It sends the positions to a neural network in batches through libtorch, and writes the results as training samples.
 
-Training happens in PyTorch, in [hex-gnn-networks](https://github.com/charliejhart/hex-gnn-networks). Its `hexgnn.selfplay` module runs the loop: export the network, run this engine, train on the new games, repeat.
+Training happens in PyTorch, in the `hexgnn` package in the folder above. Its `hexgnn.selfplay` module runs the loop: export the network, run this engine, train on the new games, repeat.
 
 ## What it does
 
 **Rules.** The board is a `u128` bitboard, so boards up to 11x11 (121 cells) fit in one integer. Six shifts and masks give the neighbours of every cell in a set at once. After each move the engine floods outwards from the new stone to see whether it joins the player's two edges. It only floods when the player's stones touch both edges.
 
-**Canonical frame.** The network always sees the board from the view of the player to move, who connects the first and last columns. When Black is to move, the board is transposed. hex-gnn-networks uses the same encoding.
+**Canonical frame.** The network always sees the board from the view of the player to move, who connects the first and last columns. When Black is to move, the board is transposed. `hexgnn` uses the same encoding.
 
 **Shannon graph.** Graph networks can take the Shannon graph of the position:
 - The nodes are the empty cells and two nodes for the edges the player to move must connect.
@@ -81,7 +81,7 @@ From `cargo run --release --example bench` on an Intel Core i5-14400F (12 thread
 
 On those 11x11 positions (81 empty cells), the analysis fills in 7.4 dead and 7.4 captured cells on average. It also drops 14.6 dominated moves. That leaves about 52 moves to search instead of 81.
 
-The Python Shannon graph builder in hex-gnn-networks takes about 270 µs, so the Rust one is about 120 times faster.
+The Python Shannon graph builder in `hexgnn` takes about 270 µs, so the Rust one is about 120 times faster.
 
 With the trained 5x5 DualGNN from the check below, on the CPU (128 games at once, 64 simulations), self-play runs at 11.5 games per second. Before the changes of 14 December 2026 it ran at 2.9 to 4.3. Three changes made the difference:
 - Keeping the subtree of the move played cut the network evaluations per game from 409 to 231.
@@ -94,7 +94,7 @@ The table's figures have no network. A ResCNN costs roughly 0.14 GFLOP per 11x11
 
 ## Network interface
 
-The engine loads a TorchScript file. `hexgnn.selfplay.export` writes one from any hex-gnn-networks model except the RNI variant. Every input kind returns a tuple `(policy, value)`, with the value for the player to move.
+The engine loads a TorchScript file. `hexgnn.selfplay.export` writes one from any `hexgnn` model except the RNI variant. Every input kind returns a tuple `(policy, value)`, with the value for the player to move.
 
 - **Grid** (ResCNN, HexGridGNN, CNN). `forward(x)`, where `x` is float `[B, cells, 5]`. The 5 features are empty, mine, theirs, on my edge, on their edge. Returns policy `[B, cells]` and value `[B]`.
 - **Graph** (ShannonGNN, GraphSAGE). `forward(x, edge_index, batch, counts)` over the batch's graphs joined into one:
@@ -112,7 +112,7 @@ The engine loads a TorchScript file. `hexgnn.selfplay.export` writes one from an
 
 ## Build
 
-The engine's rules, graph and search have no dependencies beyond `rand` and `rayon`:
+Run these commands in this folder. The engine's rules, graph and search have no dependencies beyond `rand` and `rayon`:
 
 ```
 cargo test --release
@@ -133,11 +133,11 @@ The tch crate is pinned to the version for PyTorch 2.11. A different PyTorch ver
 
 ## Use
 
-To train by self-play, run the loop from hex-gnn-networks:
+To train by self-play, run the loop from the folder above:
 
 ```
 python -m hexgnn.selfplay --model rescnn --size 9 \
-    --engine target/release/hex-selfplay --out runs/selfplay-rescnn
+    --engine engine/target/release/hex-selfplay --out runs/selfplay-rescnn
 ```
 
 To run the engine on its own:

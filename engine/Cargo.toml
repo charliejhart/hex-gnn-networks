@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.95"
 description = "A Hex self-play engine: bitboard rules, Shannon graphs and batched MCTS, with networks run through libtorch"
 license = "MIT"
-repository = "https://github.com/charliejhart/hex-selfplay"
+repository = "https://github.com/charliejhart/hex-gnn-networks"
 
 [features]
 default = []

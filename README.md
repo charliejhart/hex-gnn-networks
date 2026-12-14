@@ -1,6 +1,6 @@
 # hex-gnn-networks
 
-This repository is part of my Oxford master's project (2024). It trains neural
+This repository started as my Oxford master's project (2024). It trains neural
 networks on 11x11 Hex positions. Each model predicts the move MoHex would play
 (policy) and the winner of the game (value). The project compares these models:
 
@@ -31,6 +31,15 @@ versions without these changes.
 [gnn-neurobenzene](https://github.com/charliejhart/gnn-neurobenzene) runs a
 trained HexGridGNN inside MoHex's search. `hexgnn.selfplay` trains the same
 models by self-play on boards up to 11x11 (see Self-play below).
+
+The repository has two parts:
+
+- `hexgnn/` is the Python package that builds, trains and tests the models.
+  It rewrites the dissertation's code (see Changes from the dissertation
+  code). ResCNN, DualGNN and self-play training were added in 2026.
+- [`engine/`](engine/) is hex-selfplay, a self-play engine in Rust, written in
+  2026. It is not part of the dissertation. It was a separate repository until
+  December 2026, and its git history is kept here.
 
 ## Data
 
@@ -104,7 +113,7 @@ a position always gets the same output.
 ## Self-play
 
 `hexgnn.selfplay` trains a model by self-play instead of on MoHex's games. The
-games are played by [hex-selfplay](https://github.com/charliejhart/hex-selfplay),
+games are played by hex-selfplay, in [`engine/`](engine/),
 a Rust engine that runs the search and calls the network through libtorch.
 Each generation does four things:
 
@@ -122,7 +131,7 @@ Each generation does four things:
 
 ```sh
 python -m hexgnn.selfplay --model rescnn --size 9 \
-    --engine ../hex-selfplay/target/release/hex-selfplay --out runs/selfplay-rescnn
+    --engine engine/target/release/hex-selfplay --out runs/selfplay-rescnn
 ```
 
 By default the engine fills in dead and captured cells and searches only
@@ -157,7 +166,8 @@ self-play on 9x9 with `--init runs/rescnn/best.pt`, and a network trained on
 features cannot be exported.
 
 The engine and PyTorch must use the same libtorch version. The engine's README
-explains how to build it against the PyTorch install.
+([`engine/README.md`](engine/README.md)) explains how to build it against the
+PyTorch install.
 
 ## Changes from the dissertation code
 
