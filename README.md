@@ -146,6 +146,8 @@ A short run on a 5x5 board shows the loop learning. It used ResCNN on the CPU, 8
 
 The centre is a winning first move on 5x5. Without the swap rule, the first player should win every game once both sides play well.
 
+A second run used the dual graph network (DualGNN) with the analysis on, and the same settings. Its value loss (mean squared error against the game result) fell from 0.55 in generation 0 to 0.22 in generation 7. Predicting 0 for every position would give 1.0. An earlier version of the network had no normalisation in its value head and stayed at about 2.0.
+
 ## Not done yet
 
 - The search takes one position per game per batch. It has no virtual loss, so the batch can't be larger than the number of games.
