@@ -13,6 +13,16 @@ the moves the search considered; training masks the policy to those moves.
 For the dual model the engine also writes each sample's graph, so training
 builds no graphs in Python.
 
+Games use the swap rule unless --no-swap is given. One game in 20 is held
+out of training, and each generation reports the loss on the held-out games
+in the window as test_policy_loss and test_value_mse. From generation 1 on,
+each new network plays a match against the previous generation's and against
+generation 0's (see --match-games), and the share of games it won is
+reported as match_previous and match_first.
+
+On a GPU the engine's network runs in float16 and training uses bfloat16
+autocast (turn off with --no-half and --no-amp).
+
 The output directory holds gen-NNNN.pt (the network that played generation
 NNNN), games/gen-NNNN/ (that generation's samples), checkpoint.pt (the latest
 weights and optimiser state, used to resume) and generations.jsonl (one line
@@ -21,6 +31,7 @@ of training metrics per generation).
 
 import argparse
 import json
+from copy import deepcopy as copy_module
 import subprocess
 import time
 from dataclasses import dataclass
@@ -42,31 +53,36 @@ def input_kind(model):
     return "graph" if model.graph_input else "grid"
 
 
-class _GridExport(torch.nn.Module):
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
+class _Export(torch.nn.Module):
+    """Wraps a model in the engine's input format. With half set, the model
+    runs in float16 and the wrapper converts the inputs and outputs, so the
+    engine always sends and receives float32."""
 
+    def __init__(self, model, half):
+        super().__init__()
+        self.model = model.half() if half else model
+        self.half = half
+
+    def run(self, x, *graph):
+        if self.half:
+            x = x.half()
+        policy, value = self.model(x, *graph)
+        return policy.float(), value.float()
+
+
+class _GridExport(_Export):
     def forward(self, x):
-        return self.model(x)
+        return self.run(x)
 
 
-class _GraphExport(torch.nn.Module):
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
-
+class _GraphExport(_Export):
     def forward(self, x, edge_index, batch, counts):
-        return self.model(x, edge_index, batch, counts.shape[0])
+        return self.run(x, edge_index, batch, counts.shape[0])
 
 
-class _DualExport(torch.nn.Module):
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
-
+class _DualExport(_Export):
     def forward(self, x, edge_index, edge_type, batch, counts):
-        return self.model(x, (edge_index, edge_type), batch, counts.shape[0])
+        return self.run(x, (edge_index, edge_type), batch, counts.shape[0])
 
 
 def example_inputs(model, size, batch=3):
@@ -109,15 +125,20 @@ def example_inputs(model, size, batch=3):
     return torch.cat(xs), torch.cat(edges, dim=1), torch.cat(owner), torch.tensor(counts)
 
 
-def export(model, size, path):
+def export(model, size, path, half=False):
     """Save the model as TorchScript in the engine's input format (see the
-    engine's src/net.rs) for a size x size board."""
+    engine's src/net.rs) for a size x size board. The trace runs on the
+    model's device, which is where the engine should run it. With half set,
+    the saved network computes in float16, which is about twice as fast on
+    a GPU with tensor cores. The model itself is not changed."""
     if getattr(model, "random_dims", 0):
         raise ValueError("models with random node features cannot be exported for self-play")
-    model.eval()
-    wrapper = {"grid": _GridExport, "graph": _GraphExport, "dual": _DualExport}[input_kind(model)](model)
+    device = next(model.parameters()).device
+    copy = copy_module(model).eval()
+    wrapper = {"grid": _GridExport, "graph": _GraphExport, "dual": _DualExport}[input_kind(model)](copy, half)
+    inputs = tuple(t.to(device) for t in example_inputs(model, size))
     with torch.no_grad():
-        traced = torch.jit.trace(wrapper, example_inputs(model, size), check_trace=False)
+        traced = torch.jit.trace(wrapper, inputs, check_trace=False)
     traced.save(str(path))
     return traced
 
@@ -129,9 +150,24 @@ class SelfPlayPositions:
     moves: np.ndarray       # [S, cells] uint8, 1 where the search looked
     values: np.ndarray      # [S] float32
     graphs: tuple = None    # dual graphs: nodes [N, 2], edges [E, 3], node and edge starts [S + 1]
+    test: np.ndarray = None  # [S] bool, True for samples of held-out games
 
     def __len__(self):
         return len(self.values)
+
+
+TEST_EVERY = 20
+
+
+def held_out(boards):
+    """Which samples belong to held-out games: the first game of each chunk
+    and every TEST_EVERY-th after it. Each game starts with the empty board,
+    and no later sample has an empty board, so the empty boards count the
+    games. A chunk never changes, so a game is held out in every generation's
+    window or in none."""
+    starts = (boards != hb.EMPTY).sum(axis=1) == 0
+    game = np.maximum(np.cumsum(starts) - 1, 0)
+    return game % TEST_EVERY == 0
 
 
 def load_recent(games_dir, max_positions):
@@ -160,7 +196,8 @@ def load_recent(games_dir, max_positions):
         counts = cat("graph_counts").astype(np.int64)
         starts = [np.concatenate([[0], np.cumsum(counts[:, k])]) for k in (0, 1)]
         graphs = (cat("graph_nodes"), cat("graph_edges").astype(np.int64), starts[0], starts[1])
-    return SelfPlayPositions(cat("boards"), cat("policies"), cat("moves"), cat("values"), graphs)
+    test = np.concatenate([held_out(p["boards"]) for p in parts])
+    return SelfPlayPositions(cat("boards"), cat("policies"), cat("moves"), cat("values"), graphs, test)
 
 
 class GridCollate:
@@ -257,6 +294,17 @@ def collate_for(model, positions):
     return GraphCollate(positions) if kind == "graph" else GridCollate(positions)
 
 
+def play_match(engine, network, opponent, kind, size, games, simulations, device, swap):
+    """Plays network against opponent with the engine. Returns the engine's
+    result: games, wins, games_as_white and wins_as_white, from network's side."""
+    result = subprocess.run([
+        engine, "--model", str(network), "--opponent", str(opponent), "--input", kind,
+        "--device", device, "--size", str(size), "--games", str(games), "--simulations", str(simulations),
+        "--swap", "on" if swap else "off",
+    ], check=True, capture_output=True, text=True)
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", choices=hm.SELFPLAY_MODELS, required=True)
@@ -270,6 +318,10 @@ def main(argv=None):
     parser.add_argument("--parallel", type=int, default=256, help="games the engine plays at once")
     parser.add_argument("--no-analysis", action="store_true",
                         help="turn off the engine's dead cell, captured cell and dominated move analysis")
+    parser.add_argument("--no-swap", action="store_true", help="play without the swap rule")
+    parser.add_argument("--match-games", type=int, default=100,
+                        help="games in each match against earlier generations; 0 for no matches")
+    parser.add_argument("--match-simulations", type=int, help="simulations per move in matches (default --simulations)")
     parser.add_argument("--window", type=int, default=500_000, help="train on this many of the newest positions")
     parser.add_argument("--steps", type=int, default=1000, help="training batches per generation")
     parser.add_argument("--batch-size", type=int, default=512)
@@ -277,6 +329,8 @@ def main(argv=None):
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--no-half", action="store_true", help="run the engine's network in float32 on the GPU")
+    parser.add_argument("--no-amp", action="store_true", help="train in float32 on the GPU, without autocast")
     args = parser.parse_args(argv)
 
     out = Path(args.out)
@@ -284,8 +338,12 @@ def main(argv=None):
     device = torch.device(args.device)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+    half = device.type == "cuda" and not args.no_half
+    amp = device.type == "cuda" and not args.no_amp
+    swap = not args.no_swap
 
     model = hm.build(args.model, size=args.size).to(device)
+    kind = input_kind(model)
     optimiser = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     start = 0
     checkpoint = out / "checkpoint.pt"
@@ -300,32 +358,58 @@ def main(argv=None):
     for gen in range(start, args.generations):
         name = f"gen-{gen:04d}"
         network = out / f"{name}.pt"
-        export(model, args.size, network)
+        export(model, args.size, network, half=half)
         if device.type == "cuda":
             torch.cuda.empty_cache()
+        metrics = {"generation": gen}
+
+        began = time.time()
+        if args.match_games > 0 and gen > 0:
+            opponents = {"match_previous": out / f"gen-{gen - 1:04d}.pt", "match_first": out / "gen-0000.pt"}
+            for key, opponent in opponents.items():
+                if key == "match_first" and gen == 1:
+                    metrics[key] = metrics["match_previous"]
+                    continue
+                r = play_match(args.engine, network, opponent, kind, args.size, args.match_games,
+                               args.match_simulations or args.simulations, device.type, swap)
+                metrics[key] = r["wins"] / r["games"]
+        metrics["match_seconds"] = round(time.time() - began, 1)
+
         began = time.time()
         subprocess.run([
-            args.engine, "--model", str(network), "--input", input_kind(model),
+            args.engine, "--model", str(network), "--input", kind,
             "--device", device.type, "--size", str(args.size), "--games", str(args.games),
             "--simulations", str(args.simulations), "--parallel", str(args.parallel),
-            "--analysis", "off" if args.no_analysis else "on",
+            "--analysis", "off" if args.no_analysis else "on", "--swap", "on" if swap else "off",
             "--seed", str(gen), "--out", str(out / "games" / name),
         ], check=True)
-        played = time.time() - began
+        metrics["selfplay_seconds"] = round(time.time() - began, 1)
 
         positions = load_recent(out / "games", args.window)
-        sampler = RandomSampler(range(len(positions)), replacement=True, num_samples=args.steps * args.batch_size)
-        loader = DataLoader(range(len(positions)), batch_size=args.batch_size, sampler=sampler,
-                            collate_fn=collate_for(model, positions), num_workers=args.workers)
+        train_idx, test_idx = np.flatnonzero(~positions.test), np.flatnonzero(positions.test)
+        collate = collate_for(model, positions)
+        sampler = RandomSampler(train_idx, replacement=True, num_samples=args.steps * args.batch_size)
+        loader = DataLoader(train_idx, batch_size=args.batch_size, sampler=sampler, collate_fn=collate,
+                            num_workers=args.workers)
         began = time.time()
-        metrics = run_epoch(model, loader, device, optimiser)
-        metrics.update(generation=gen, window=len(positions), selfplay_seconds=round(played, 1),
-                       train_seconds=round(time.time() - began, 1))
+        metrics.update(run_epoch(model, loader, device, optimiser, amp=amp))
+        metrics.update(window=len(positions), train_seconds=round(time.time() - began, 1))
+        if len(test_idx):
+            test_loader = DataLoader(test_idx, batch_size=args.batch_size, collate_fn=collate,
+                                     num_workers=args.workers)
+            test = run_epoch(model, test_loader, device, amp=amp)
+            metrics.update({f"test_{k}": v for k, v in test.items()})
         torch.save({"model": model.state_dict(), "optimiser": optimiser.state_dict(), "generation": gen}, checkpoint)
         with open(out / "generations.jsonl", "a") as f:
             f.write(json.dumps(metrics) + "\n")
-        print(f"generation {gen}: policy loss {metrics['policy_loss']:.3f}, value mse {metrics['value_mse']:.3f}, "
-              f"{metrics['window']} positions", flush=True)
+        line = (f"generation {gen}: policy loss {metrics['policy_loss']:.3f}, value mse {metrics['value_mse']:.3f}, "
+                f"{metrics['window']} positions")
+        if "test_value_mse" in metrics:
+            line += f"; test policy loss {metrics['test_policy_loss']:.3f}, value mse {metrics['test_value_mse']:.3f}"
+        if "match_previous" in metrics:
+            line += f"; won {metrics['match_previous']:.0%} against the previous network, " \
+                    f"{metrics['match_first']:.0%} against generation 0"
+        print(line, flush=True)
 
 
 if __name__ == "__main__":

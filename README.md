@@ -106,11 +106,19 @@ a position always gets the same output.
 `hexgnn.selfplay` trains a model by self-play instead of on MoHex's games. The
 games are played by [hex-selfplay](https://github.com/charliejhart/hex-selfplay),
 a Rust engine that runs the search and calls the network through libtorch.
-Each generation does three things:
+Each generation does four things:
 
 1. It exports the current network as TorchScript.
-2. It runs the engine, which plays `--games` games with that network.
-3. It trains for `--steps` batches on the newest `--window` positions.
+2. From generation 1 on, it plays the new network against the previous
+   generation's and against generation 0's, `--match-games` games each. The
+   shares of games won are saved as `match_previous` and `match_first`. This
+   is the only measure of playing strength, since the training losses only
+   show how well the network predicts its own search.
+3. It runs the engine, which plays `--games` games with that network.
+4. It trains for `--steps` batches on the newest `--window` positions. One
+   game in 20 is held out, and the loss on the held-out games in the window is
+   saved as `test_policy_loss` and `test_value_mse`. A gap between these and
+   the training losses shows overfitting.
 
 ```sh
 python -m hexgnn.selfplay --model rescnn --size 9 \
@@ -121,6 +129,19 @@ By default the engine fills in dead and captured cells and searches only
 undominated moves (`--no-analysis` turns this off). Each sample holds the
 filled-in board the network saw and the moves the search considered.
 Training masks the policy to those moves.
+
+Games use the swap rule (`--no-swap` turns it off). Without it, the first
+player wins with perfect play, so once the network learns this most value
+targets say only that White wins. With it, White learns to open with moves
+that are close to even.
+
+On a GPU, the exported network runs in float16 and training uses bfloat16
+autocast. On cards with tensor cores, such as an RTX 3070, both should be
+about twice as fast as float32, but this has not been measured yet.
+`--no-half` and `--no-amp` turn them off. The losses are always
+computed in float32.
+
+Each generation writes one line of metrics to `generations.jsonl`.
 
 `--model dual` trains DualGNN, which exists only for self-play. Its input
 holds both players' Shannon graphs on one set of nodes, with each group of

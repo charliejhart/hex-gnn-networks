@@ -37,7 +37,7 @@ def sum_neighbours(h, edge_index):
 def mean_neighbours(h, edge_index):
     src, dst = edge_index
     total = sum_neighbours(h, edge_index)
-    degree = torch.zeros(h.shape[0], device=h.device).index_add_(0, dst, torch.ones_like(dst, dtype=h.dtype))
+    degree = h.new_zeros(h.shape[0]).index_add_(0, dst, torch.ones_like(dst, dtype=h.dtype))
     return total / degree.clamp(min=1).unsqueeze(-1)
 
 
@@ -221,9 +221,9 @@ class ResCNN(nn.Module):
 def _pool_graphs(h, batch, num_graphs):
     dim = h.shape[-1]
     index = batch.unsqueeze(-1).expand(-1, dim)
-    total = torch.zeros(num_graphs, dim, device=h.device).index_add_(0, batch, h)
-    count = torch.zeros(num_graphs, device=h.device).index_add_(0, batch, torch.ones_like(batch, dtype=h.dtype))
-    maximum = torch.full((num_graphs, dim), float("-inf"), device=h.device).scatter_reduce(
+    total = h.new_zeros(num_graphs, dim).index_add_(0, batch, h)
+    count = h.new_zeros(num_graphs).index_add_(0, batch, torch.ones_like(batch, dtype=h.dtype))
+    maximum = h.new_full((num_graphs, dim), float("-inf")).scatter_reduce(
         0, index, h, reduce="amax", include_self=True)
     return torch.cat([total, maximum, total / count.unsqueeze(-1)], dim=-1)
 

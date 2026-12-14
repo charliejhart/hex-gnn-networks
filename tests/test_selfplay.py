@@ -29,7 +29,7 @@ def test_small_board_helpers():
 @pytest.mark.parametrize("name", EXPORTABLE)
 def test_export_matches_the_model_at_another_batch_size(name, tmp_path):
     torch.manual_seed(0)
-    model = hm.build(name, size=SIZE)
+    model = hm.build(name, size=SIZE).eval()
     path = tmp_path / "net.pt"
     selfplay.export(model, SIZE, path)
     loaded = torch.jit.load(str(path))
@@ -46,6 +46,51 @@ def test_export_matches_the_model_at_another_batch_size(name, tmp_path):
     assert value.shape == (7,)
     torch.testing.assert_close(policy, want_policy)
     torch.testing.assert_close(value, want_value)
+
+
+@pytest.mark.parametrize("name", EXPORTABLE)
+def test_half_export_is_close_to_the_model(name, tmp_path):
+    torch.manual_seed(0)
+    model = hm.build(name, size=SIZE).eval()
+    path = tmp_path / "net.pt"
+    selfplay.export(model, SIZE, path, half=True)
+    assert next(model.parameters()).dtype == torch.float32  # the model is not changed
+    loaded = torch.jit.load(str(path))
+    inputs = selfplay.example_inputs(model, SIZE, batch=4)
+    want = selfplay.export(model, SIZE, tmp_path / "float.pt")(*inputs)
+    got = loaded(*inputs)
+    for g, w in zip(got, want):
+        assert g.dtype == torch.float32
+        torch.testing.assert_close(g, w, atol=0.05, rtol=0.05)
+
+
+@pytest.mark.parametrize("name", ["rescnn", "hexgrid", "shannon", "dual"])
+def test_training_under_autocast(name, tmp_path):
+    rng = np.random.default_rng(1)
+    write_chunk(tmp_path / "gen-0000", "seed0-chunk00000", 24, rng)
+    positions = selfplay.load_recent(tmp_path, 1000)
+    model = hm.build(name, size=SIZE)
+    loader = DataLoader(range(len(positions)), batch_size=8, collate_fn=selfplay.collate_for(model, positions))
+    optimiser = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    metrics = run_epoch(model, loader, torch.device("cpu"), optimiser, amp=True)
+    assert np.isfinite(metrics["loss"])
+    assert all(p.dtype == torch.float32 for p in model.parameters())
+
+
+def test_held_out_games_are_whole_games():
+    lengths = [3, 5, 4] * 20  # 60 games
+    boards = []
+    for n in lengths:
+        for k in range(n):
+            b = np.zeros(SIZE * SIZE, np.uint8)
+            b[:k] = hb.TO_PLAY
+            boards.append(b)
+    test = selfplay.held_out(np.array(boards))
+    starts = np.cumsum([0] + lengths[:-1])
+    held = [bool(test[s]) for s in starts]
+    assert sum(held) == 60 // selfplay.TEST_EVERY
+    for s, n, h in zip(starts, lengths, held):
+        assert (test[s:s + n] == h).all()
 
 
 def write_chunk(directory, stem, n, rng):
@@ -103,12 +148,25 @@ def test_load_recent_takes_the_newest_chunks_and_trains(tmp_path):
 @pytest.mark.parametrize("name", ["rescnn", "shannon", "dual"])
 def test_two_generations_with_the_engine(name, tmp_path):
     args = ["--model", name, "--size", str(SIZE), "--engine", os.environ["HEX_SELFPLAY"], "--out", str(tmp_path),
-            "--generations", "2", "--games", "8", "--simulations", "8", "--parallel", "4",
+            "--match-games", "4", "--generations", "2", "--games", "8", "--simulations", "8", "--parallel", "4",
             "--steps", "2", "--batch-size", "16", "--workers", "0", "--device", "cpu"]
     selfplay.main(args)
-    lines = (tmp_path / "generations.jsonl").read_text().splitlines()
-    assert [json.loads(line)["generation"] for line in lines] == [0, 1]
+    lines = [json.loads(line) for line in (tmp_path / "generations.jsonl").read_text().splitlines()]
+    assert [m["generation"] for m in lines] == [0, 1]
+    assert "match_previous" not in lines[0]
+    assert 0 <= lines[1]["match_previous"] <= 1 and lines[1]["match_first"] == lines[1]["match_previous"]
+    assert all(np.isfinite(m["test_value_mse"]) and m["test_positions"] < m["positions"] for m in lines)
     assert (tmp_path / "gen-0001.pt").exists()
     # Resuming continues from the checkpoint.
     selfplay.main(args[:-12] + ["--generations", "3"] + args[-10:])
-    assert len((tmp_path / "generations.jsonl").read_text().splitlines()) == 3
+    lines = [json.loads(line) for line in (tmp_path / "generations.jsonl").read_text().splitlines()]
+    assert len(lines) == 3 and 0 <= lines[2]["match_first"] <= 1
+
+
+@pytest.mark.skipif("HEX_SELFPLAY" not in os.environ, reason="set HEX_SELFPLAY to the hex-selfplay binary")
+def test_match_between_equal_networks_is_even(tmp_path):
+    model = hm.build("rescnn", size=SIZE)
+    path = tmp_path / "net.pt"
+    selfplay.export(model, SIZE, path)
+    r = selfplay.play_match(os.environ["HEX_SELFPLAY"], path, path, "grid", SIZE, 10, 8, "cpu", True)
+    assert r == {"games": 10, "wins": 5, "games_as_white": 5, "wins_as_white": r["wins_as_white"]}

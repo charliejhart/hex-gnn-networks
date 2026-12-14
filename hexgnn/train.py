@@ -29,6 +29,7 @@ STAGES = {"opening (1-14 stones)": (1, 14), "middle (15-29)": (15, 29), "late (3
 def grid_outputs(model, batch):
     """Per-position policy loss, top-1 and top-3 hits, and stone count."""
     policy, value = model(batch.x)
+    policy, value = policy.float(), value.float()  # losses in float32 under autocast
     logits = policy.masked_fill(~batch.legal, NEG)
     policy_loss = -(batch.target * torch.log_softmax(logits, dim=-1)).sum(-1)
     best = batch.target.argmax(-1, keepdim=True)
@@ -42,6 +43,7 @@ def grid_outputs(model, batch):
 def graph_outputs(model, batch):
     num_graphs = len(batch.value)
     policy, value = model(batch.x, batch.edge_index, batch.batch, num_graphs)
+    policy, value = policy.float(), value.float()  # losses in float32 under autocast
     logits = policy.masked_fill(~batch.legal, NEG)
     index = batch.batch
     device = logits.device
@@ -70,7 +72,11 @@ def graph_outputs(model, batch):
     return value, policy_loss, top1_hit, top3_hit, stones
 
 
-def run_epoch(model, loader, device, optimiser=None, value_weight=0.5, by_stage=False):
+def run_epoch(model, loader, device, optimiser=None, value_weight=0.5, by_stage=False, amp=False):
+    """One pass over the loader, training if an optimiser is given. With amp
+    set, the forward pass runs in bfloat16 where it is safe (torch.autocast),
+    which is faster on GPUs with tensor cores. bfloat16 has the range of
+    float32, so it needs no loss scaling."""
     training = optimiser is not None
     model.train(training)
     outputs = graph_outputs if model.graph_input else grid_outputs
@@ -78,7 +84,8 @@ def run_epoch(model, loader, device, optimiser=None, value_weight=0.5, by_stage=
     with torch.set_grad_enabled(training):
         for batch in loader:
             batch = batch.to(device)
-            value, policy_loss, top1, top3, stones = outputs(model, batch)
+            with torch.autocast(torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
+                value, policy_loss, top1, top3, stones = outputs(model, batch)
             value_error = (value - batch.value) ** 2
             loss = (1 - value_weight) * policy_loss.mean() + value_weight * value_error.mean()
             if training:
@@ -139,6 +146,7 @@ def main(argv=None):
     parser.add_argument("--max-games", type=int, help="use only the first N games (for quick checks)")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-amp", action="store_true", help="train in float32 on the GPU, without autocast")
     args = parser.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -152,6 +160,7 @@ def main(argv=None):
     positions = hd.load_positions(args.games, args.max_games)
     train_idx, val_idx, test_idx = hd.split_by_game(positions, seed=args.seed)
     model = hm.build(args.model, dissertation=args.dissertation).to(device)
+    amp = device.type == "cuda" and not args.no_amp
     if model.graph_input:
         train_collate = eval_collate = hd.GraphCollate(positions)
     else:
@@ -175,8 +184,8 @@ def main(argv=None):
     with open(out / "epochs.jsonl", "w") as log:
         for epoch in range(1, args.epochs + 1):
             start = time.time()
-            train = run_epoch(model, train_loader, device, optimiser)
-            val = run_epoch(model, val_loader, device)
+            train = run_epoch(model, train_loader, device, optimiser, amp=amp)
+            val = run_epoch(model, val_loader, device, amp=amp)
             log.write(json.dumps({"epoch": epoch, "train": train, "val": val}) + "\n")
             log.flush()
             print(f"epoch {epoch}: train loss {train['loss']:.4f}, val loss {val['loss']:.4f}, "
