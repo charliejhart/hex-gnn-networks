@@ -157,6 +157,22 @@ impl Board {
         Board { geometry: Geometry::get(size), stones: [0, 0], to_play: Colour::White, winner: None }
     }
 
+    /// A board with the given stones and player to move. The stones must not
+    /// overlap.
+    pub fn from_stones(size: usize, white: Bits, black: Bits, to_play: Colour) -> Board {
+        let g = Geometry::get(size);
+        assert!(white & black == 0 && (white | black) & !g.all == 0, "stones overlap or lie off the board");
+        let joins = |stones: Bits, a: Bits, b: Bits| g.flood(stones, stones & a) & b != 0;
+        let winner = if joins(white, g.col_first, g.col_last) {
+            Some(Colour::White)
+        } else if joins(black, g.row_first, g.row_last) {
+            Some(Colour::Black)
+        } else {
+            None
+        };
+        Board { geometry: g, stones: [white, black], to_play, winner }
+    }
+
     pub fn geometry(&self) -> &'static Geometry {
         self.geometry
     }

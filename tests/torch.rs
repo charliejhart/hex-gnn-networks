@@ -8,7 +8,7 @@ use std::process::Command;
 
 use common::random_boards;
 use hex_selfplay::board::Position;
-use hex_selfplay::graph::append_shannon_graph;
+use hex_selfplay::graph::{append_shannon_graph, DualGraph};
 use hex_selfplay::mcts::{Config, Evaluator, SelfPlay};
 use hex_selfplay::net::{Input, TorchNet};
 
@@ -58,10 +58,26 @@ fn grid_and_graph_networks() {
         offset += nodes;
     }
 
+    let mut dual = TorchNet::load(&dir.join("dual.pt"), Input::Dual, tch::Device::Cpu).unwrap();
+    dual.evaluate(&positions, &mut logits, &mut values).unwrap();
+    let mut offset = 0;
+    for (k, p) in positions.iter().enumerate() {
+        let mut g = DualGraph::default();
+        let nodes = g.append(p, 0);
+        let theirs = g.types.iter().filter(|&&t| t == 1).count() as f32;
+        let stones: u32 = g.stones.iter().map(|&s| s as u32).sum();
+        let want = theirs + stones as f32 / cells as f32 / 100.0;
+        assert!((values[k] - want).abs() < 1e-3, "{} vs {want}", values[k]);
+        for (j, cell) in hex_selfplay::board::BitIter(p.empty()).enumerate() {
+            assert_eq!(logits[k * cells + cell], (offset + j) as f32);
+        }
+        offset += nodes;
+    }
+
     // A short self-play run through each network.
-    for (name, input) in [("grid.pt", Input::Grid), ("graph.pt", Input::Graph)] {
+    for (name, input) in [("grid.pt", Input::Grid), ("graph.pt", Input::Graph), ("dual.pt", Input::Dual)] {
         let mut net = TorchNet::load(&dir.join(name), input, tch::Device::Cpu).unwrap();
-        let mut sp = SelfPlay::new(5, Config { simulations: 8, ..Config::for_size(5) }, 4, 6, 1);
+        let mut sp = SelfPlay::new(5, Config { simulations: 8, ..Config::for_size(5) }, 4, 6, 1, input == Input::Dual);
         while sp.step(&mut net).unwrap() {}
         assert_eq!(sp.games_finished, 6);
     }

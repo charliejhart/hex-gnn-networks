@@ -10,15 +10,38 @@ Training happens in PyTorch, in [hex-gnn-networks](https://github.com/charliejha
 
 **Canonical frame.** The network always sees the board from the view of the player to move, who connects the first and last columns. When Black is to move, the board is transposed. hex-gnn-networks uses the same encoding.
 
-**Shannon graph.** Graph networks take the Shannon graph of the position:
+**Shannon graph.** Graph networks can take the Shannon graph of the position:
 - The nodes are the empty cells and two nodes for the edges the player to move must connect.
 - Two nodes are joined when they are neighbours, or when both touch the same group of that player's stones.
 - The opponent's stones are deleted.
 
 Adjacency is one 128-bit set per node, so building a graph is a few hundred bit operations.
 
+**Dual graph.** The second graph input holds both players' Shannon graphs on one set of nodes:
+- The nodes are the empty cells, four edge nodes (two per player), and one node per group of stones.
+- A group is one node joined to each empty cell next to it, rather than a clique over those cells. A group with k empty neighbours costs k edges instead of about k²/2.
+- A group that touches one of its owner's edges is merged into that edge node.
+- Edges of type 0 form the Shannon graph of the player to move. Edges of type 1 form the opponent's. So the network sees the opponent's connections directly, not only as gaps in its own graph.
+
+**Inferior cell analysis.** Before the network sees a position, the engine works out which cells and moves cannot matter. Every rule is exact: it never changes the result under perfect play.
+- **Dead cells.** A cell is dead if its neighbours in either player's Shannon graph are all joined to each other. It makes no difference who takes it.
+- **Captured cells.** Two cells are captured by a player if each is dead once the player takes the other. If the opponent takes one, the player takes the other, so the player can treat both as theirs.
+- **Filling in.** Dead and captured cells are filled in with stones, and the checks repeat until nothing changes. The filled-in position has the same value as the original.
+- **Dominated moves.** Move x dominates move y if every neighbour of y, other than x, is a neighbour of x. This test is applied in both players' graphs. The search drops a move only if a move it keeps dominates it, so a winning move is always kept.
+- **Decided positions.** If the filled-in position connects a player's edges, or the player to move can connect them in one move, the result is known. The search scores it without the network, and a game ends as soon as its current position is decided.
+
+Dead and captured cells stay so whatever is played elsewhere. So inside the search tree, each position starts from its parent's filled-in position and only rechecks the cells near the new stone.
+
+The rules are checked against an exact solver on 30,321 positions from boards up to 5x5 (`tests/analysis.rs`):
+- The filled-in position always has the same value.
+- Every decided result is right.
+- A winning move is always kept.
+
+The analysis finds fewer captured cells than MoHex. MoHex uses a large set of hand-made patterns, while this uses only the two graph rules.
+
 **Search.** PUCT search, as in AlphaZero:
 - Each game has its own tree in a flat array.
+- Only the moves the analysis keeps become children.
 - A game descends its tree until it reaches a position the network has not seen.
 - The engine collects one such position from every game and evaluates them in one batch, so the batch size is the number of games in parallel.
 - The root gets Dirichlet noise.
@@ -26,11 +49,13 @@ Adjacency is one 128-bit set per node, so building a graph is a few hundred bit 
 - Rayon spreads the games across CPU threads.
 
 **Samples.** Each move gives one sample:
-- the canonical board
+- the canonical board the network saw, filled in
 - the share of root visits for each cell
+- the moves the search considered, which training uses to mask the policy
 - +1 if the player to move went on to win, otherwise -1
+- for a dual-graph network, the dual graph, so training builds no graphs in Python
 
-Samples are written in chunks of `.npy` files that `numpy.load` reads.
+Samples are written in chunks of `.npy` files that `numpy.load` reads. `src/records.rs` lists the files.
 
 ## Speed
 
@@ -38,15 +63,23 @@ From `cargo run --release --example bench` on an Intel Core i5-14400F (12 thread
 
 | | |
 |---|---|
-| Move with win check, 11x11 random games | 27 ns |
-| Shannon graph, 11x11 board one third full | 2.2 µs (one thread) |
-| Search steps per second, 256 games of 11x11, uniform network | 3.1 million |
+| Move with win check, 11x11 random games | 26 ns |
+| Shannon graph, 11x11 board one third full | 2.1 µs (one thread) |
+| Dual graph, same positions | 2.7 µs (one thread) |
+| Inferior cell analysis from scratch, same positions | 13.4 µs (one thread) |
+| Inferior cell analysis after one move, as in the search tree | 5.1 µs (one thread) |
+| Search steps per second, 256 games of 11x11, uniform network, no analysis | 3.0 million |
+| The same, with the analysis | 0.67 million |
 
-The Python Shannon graph builder in hex-gnn-networks takes about 270 µs, so this one is about 120 times faster. At 3 million search steps a second, the network sets the speed of self-play.
+On those 11x11 positions (81 empty cells), the analysis fills in 7.4 dead and 7.4 captured cells on average. It also drops 14.6 dominated moves. That leaves about 52 moves to search instead of 81.
+
+The Python Shannon graph builder in hex-gnn-networks takes about 270 µs, so the Rust one is about 120 times faster.
+
+These figures have no network. A ResCNN costs roughly 0.14 GFLOP per 11x11 position, so a 3070 should take tens of microseconds per position. That is an estimate, not a measurement. Even with the analysis, the search then takes a small share of the time.
 
 ## Network interface
 
-The engine loads a TorchScript file. `hexgnn.selfplay.export` writes one from any hex-gnn-networks model except the RNI variant. Both input kinds return a tuple `(policy, value)`, with the value for the player to move.
+The engine loads a TorchScript file. `hexgnn.selfplay.export` writes one from any hex-gnn-networks model except the RNI variant. Every input kind returns a tuple `(policy, value)`, with the value for the player to move.
 
 - **Grid** (ResCNN, HexGridGNN, CNN). `forward(x)`, where `x` is float `[B, cells, 5]`. The 5 features are empty, mine, theirs, on my edge, on their edge. Returns policy `[B, cells]` and value `[B]`.
 - **Graph** (ShannonGNN, GraphSAGE). `forward(x, edge_index, batch, counts)` over the batch's graphs joined into one:
@@ -56,6 +89,11 @@ The engine loads a TorchScript file. `hexgnn.selfplay.export` writes one from an
   - `counts` is long `[B]` and gives the nodes in each graph
 
   Returns policy `[nodes]` and value `[B]`.
+- **Dual** (DualGNN). `forward(x, edge_index, edge_type, batch, counts)`, as for Graph, over the batch's dual graphs:
+  - `x` is float `[nodes, 6]`: a one-hot node kind (empty cell, my group, their group, my edge, their edge), then the node's stones divided by the number of cells
+  - `edge_type` is long `[E]`: 0 for my graph, 1 for the opponent's
+
+  Returns policy `[nodes]` and value `[B]`. The policy is read for the empty-cell nodes, which come first in each graph.
 
 ## Build
 
@@ -94,11 +132,11 @@ target/release/hex-selfplay --model gen-0000.pt --input grid --size 9 \
     --games 1000 --parallel 256 --simulations 200 --out games/
 ```
 
-Without `--model`, the engine uses a uniform network: equal priors and a value of 0. `--help` lists every option.
+Without `--model`, the engine uses a uniform network: equal priors and a value of 0. `--analysis off` turns off the inferior cell analysis, to measure what it adds. `--help` lists every option.
 
 ## A first check
 
-A short run on a 5x5 board shows the loop learning. It used ResCNN on the CPU, 8 generations of 400 games, and 64 simulations per move:
+A short run on a 5x5 board shows the loop learning. It used ResCNN on the CPU, 8 generations of 400 games, and 64 simulations per move, before the analysis was added:
 
 | | Generation 0 | Generation 7 |
 |---|---|---|
@@ -112,6 +150,7 @@ The centre is a winning first move on 5x5. Without the swap rule, the first play
 
 - The search takes one position per game per batch. It has no virtual loss, so the batch can't be larger than the number of games.
 - The tree is discarded after each move rather than kept for the next search.
+- The analysis has no virtual-connection search (H-search). MoHex's version of it takes milliseconds per position, which would slow self-play too much.
 - The CPU and GPU take turns. Splitting the games into two halves would let one half search while the network evaluates the other.
 - There is no swap rule. Without it the first player can always win with perfect play.
 - There is no match play between networks and no GTP interface yet.

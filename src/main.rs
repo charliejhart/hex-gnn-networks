@@ -12,7 +12,7 @@ Usage: hex-selfplay --out DIR [options]
 Plays self-play games and writes training samples to DIR as .npy chunks.
 
   --model PATH          TorchScript network (default: uniform priors, value 0)
-  --input grid|graph    the network's input kind (default grid)
+  --input grid|graph|dual  the network's input kind (default grid)
   --device cpu|cuda     where the network runs (default cuda if available)
   --size N              board size, 1 to 11 (default 9)
   --games N             games to play (default 1000)
@@ -23,6 +23,8 @@ Plays self-play games and writes training samples to DIR as .npy chunks.
   --dirichlet-fraction X  share of root priors from noise (default 0.25)
   --temperature-moves N opening moves chosen by visit share (default cells / 8)
   --chunk-games N       games per output chunk (default 100)
+  --analysis on|off     fill in dead and captured cells, prune dominated
+                        moves and end decided games (default on)
   --seed N              random seed (default 0)
 ";
 
@@ -71,11 +73,17 @@ fn parse_args() -> Result<Args, Error> {
         dirichlet_alpha: num("dirichlet-alpha", take("dirichlet-alpha"), defaults.dirichlet_alpha)?,
         dirichlet_fraction: num("dirichlet-fraction", take("dirichlet-fraction"), defaults.dirichlet_fraction)?,
         temperature_moves: num("temperature-moves", take("temperature-moves"), defaults.temperature_moves)?,
+        analysis: match take("analysis").as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(other) => return Err(format!("--analysis must be on or off, not {other:?}").into()),
+        },
     };
     let input = match take("input").as_deref() {
         None | Some("grid") => Input::Grid,
         Some("graph") => Input::Graph,
-        Some(other) => return Err(format!("--input must be grid or graph, not {other:?}").into()),
+        Some("dual") => Input::Dual,
+        Some(other) => return Err(format!("--input must be grid, graph or dual, not {other:?}").into()),
     };
     let device = match take("device").as_deref() {
         None => tch::Device::cuda_if_available(),
@@ -103,7 +111,8 @@ fn parse_args() -> Result<Args, Error> {
 
 fn run(args: Args, evaluator: &mut impl Evaluator) -> Result<(), Error> {
     std::fs::create_dir_all(&args.out)?;
-    let mut selfplay = SelfPlay::new(args.size, args.config.clone(), args.parallel, args.games, args.seed);
+    let mut selfplay =
+        SelfPlay::new(args.size, args.config.clone(), args.parallel, args.games, args.seed, args.input == Input::Dual);
     let start = Instant::now();
     let mut chunk = 0;
     let mut games_in_chunk = 0;

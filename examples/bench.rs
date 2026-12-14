@@ -4,8 +4,9 @@
 
 use std::time::Instant;
 
+use hex_selfplay::analysis::{analyse, analyse_after};
 use hex_selfplay::board::{Board, Position};
-use hex_selfplay::graph::append_shannon_graph;
+use hex_selfplay::graph::{append_shannon_graph, DualGraph};
 use hex_selfplay::mcts::{Config, SelfPlay, Uniform};
 use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
@@ -35,10 +36,11 @@ fn random_games(size: usize, games: usize) {
     );
 }
 
-fn shannon_graphs(size: usize) {
+/// Positions from random games, one third full, with no winner.
+fn positions(size: usize, count: usize) -> Vec<Position> {
     let mut rng = SmallRng::seed_from_u64(1);
-    let mut positions: Vec<Position> = Vec::new();
-    while positions.len() < 10_000 {
+    let mut out = Vec::new();
+    while out.len() < count {
         let mut order: Vec<usize> = (0..size * size).collect();
         order.shuffle(&mut rng);
         let mut board = Board::new(size);
@@ -49,34 +51,87 @@ fn shannon_graphs(size: usize) {
             }
         }
         if board.winner().is_none() {
-            positions.push(board.position());
+            out.push(board.position());
         }
     }
-    let (mut src, mut dst) = (Vec::new(), Vec::new());
-    let start = Instant::now();
+    out
+}
+
+fn time_each(label: &str, positions: &[Position], mut f: impl FnMut(&Position)) {
     let rounds = 20;
+    let start = Instant::now();
     for _ in 0..rounds {
-        for p in &positions {
-            src.clear();
-            dst.clear();
-            append_shannon_graph(p, 0, &mut src, &mut dst);
+        for p in positions {
+            f(p);
         }
     }
     let secs = start.elapsed().as_secs_f64();
+    println!("{label}: {:.2} us each (one thread)", secs * 1e6 / (rounds * positions.len()) as f64);
+}
+
+fn per_position(size: usize) {
+    let ps = positions(size, 10_000);
+    let (mut src, mut dst) = (Vec::new(), Vec::new());
+    time_each(&format!("{size}x{size} Shannon graph, one third full"), &ps, |p| {
+        src.clear();
+        dst.clear();
+        append_shannon_graph(p, 0, &mut src, &mut dst);
+    });
+    let mut dual = DualGraph::default();
+    time_each(&format!("{size}x{size} dual graph, one third full"), &ps, |p| {
+        dual.clear();
+        dual.append(p, 0);
+    });
+    time_each(&format!("{size}x{size} inferior cell analysis, one third full"), &ps, |p| {
+        std::hint::black_box(analyse(p));
+    });
+    let after: Vec<(Position, usize)> = ps
+        .iter()
+        .map(analyse)
+        .filter(|a| a.decided.is_none())
+        .map(|a| (a.filled, a.moves.trailing_zeros() as usize))
+        .collect();
+    let rounds = 20;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        for (p, m) in &after {
+            std::hint::black_box(analyse_after(p, *m));
+        }
+    }
     println!(
-        "{size}x{size} Shannon graphs, one third full: {:.2} us each (one thread)",
-        secs * 1e6 / (rounds * positions.len()) as f64
+        "{size}x{size} analysis after one move, as in the search tree: {:.2} us each (one thread)",
+        start.elapsed().as_secs_f64() * 1e6 / (rounds * after.len()) as f64
+    );
+    let (mut dead, mut captured, mut pruned, mut decided) = (0u64, 0u64, 0u64, 0usize);
+    for p in &ps {
+        let a = analyse(p);
+        dead += a.dead.count_ones() as u64;
+        captured += a.captured.count_ones() as u64;
+        decided += a.decided.is_some() as usize;
+        if a.decided.is_none() {
+            pruned += (a.filled.empty() & !a.moves).count_ones() as u64;
+        }
+    }
+    let n = ps.len() as f64;
+    println!(
+        "  per position: {:.2} dead, {:.2} captured, {:.2} pruned moves of {:.1} empty; {:.1}% decided",
+        dead as f64 / n,
+        captured as f64 / n,
+        pruned as f64 / n,
+        ps.iter().map(|p| p.empty().count_ones() as f64).sum::<f64>() / n,
+        100.0 * decided as f64 / n
     );
 }
 
-fn search(size: usize) {
-    let config = Config { simulations: 200, ..Config::for_size(size) };
-    let mut sp = SelfPlay::new(size, config, 256, 256, 0);
+fn search(size: usize, analysis: bool) {
+    let config = Config { simulations: 200, analysis, ..Config::for_size(size) };
+    let mut sp = SelfPlay::new(size, config, 256, 256, 0, false);
     let start = Instant::now();
     while sp.step(&mut Uniform).unwrap() {}
     let secs = start.elapsed().as_secs_f64();
     println!(
-        "{size}x{size} self-play, 256 games, 200 simulations, uniform network: {:.0} evaluations/s ({} threads)",
+        "{size}x{size} self-play, 256 games, 200 simulations, uniform network, analysis {}: {:.0} evaluations/s ({} threads)",
+        if analysis { "on" } else { "off" },
         sp.evaluations as f64 / secs,
         rayon::current_num_threads()
     );
@@ -85,8 +140,10 @@ fn search(size: usize) {
 fn main() {
     random_games(11, 200_000);
     random_games(9, 200_000);
-    shannon_graphs(11);
-    shannon_graphs(9);
-    search(9);
-    search(11);
+    per_position(11);
+    per_position(9);
+    for analysis in [false, true] {
+        search(9, analysis);
+        search(11, analysis);
+    }
 }

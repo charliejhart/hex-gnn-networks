@@ -8,13 +8,21 @@
 //!
 //! A node's value is from the view of the player who moved into it, so a
 //! parent picks the child with the highest value.
+//!
+//! With `Config::analysis` on, each new position goes through the inferior
+//! cell analysis first: [`analyse`] at the root, and [`analyse_after`] from
+//! the parent's filled-in position below it. The network sees the
+//! filled-in position, only undominated moves become children, and a
+//! position the analysis decides is scored exactly without the network. A
+//! game ends as soon as its current position is decided.
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::{Distribution, Gamma};
 use rayon::prelude::*;
 
-use crate::board::{BitIter, Board, Colour, Position};
+use crate::analysis::{analyse, analyse_after, Analysis};
+use crate::board::{BitIter, Bits, Board, Colour, Position};
 use crate::records::Records;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -53,6 +61,8 @@ pub struct Config {
     /// Moves at the start of each game chosen in proportion to visit counts.
     /// Later moves take the most visited child.
     pub temperature_moves: u32,
+    /// Run the inferior cell analysis on each new position.
+    pub analysis: bool,
 }
 
 impl Config {
@@ -66,6 +76,7 @@ impl Config {
             dirichlet_alpha: (10.0 / cells).min(1.0),
             dirichlet_fraction: 0.25,
             temperature_moves: (size * size / 8).max(1) as u32,
+            analysis: true,
         }
     }
 }
@@ -73,6 +84,8 @@ impl Config {
 #[derive(Clone, Copy, Debug)]
 struct Node {
     first_child: u32,
+    /// Index of the node's filled-in position in `Game::filled`, once expanded.
+    filled: u32,
     prior: f32,
     value_sum: f32,
     visits: u32,
@@ -82,19 +95,23 @@ struct Node {
 
 impl Node {
     fn new(cell: usize, prior: f32) -> Node {
-        Node { first_child: 0, prior, value_sum: 0.0, visits: 0, cell: cell as u8, num_children: 0 }
+        Node { first_child: 0, filled: 0, prior, value_sum: 0.0, visits: 0, cell: cell as u8, num_children: 0 }
     }
 }
 
 struct Sample {
-    cells: Vec<u8>,
+    /// The position the network saw: filled in, if the analysis is on.
+    position: Position,
     policy: Vec<f32>,
+    /// Canonical cells searched.
+    moves: Bits,
     to_play: Colour,
 }
 
 /// What a game needs next.
 pub enum Step {
     /// The network's output for this position, passed to [`Game::receive`].
+    /// With the analysis on, the position is filled in.
     Evaluate(Position),
     /// The game is over.
     Finished,
@@ -105,7 +122,10 @@ pub struct Game {
     board: Board,
     nodes: Vec<Node>,
     path: Vec<u32>,
-    leaf: Option<Board>,
+    leaf: Option<(Board, Analysis)>,
+    filled: Vec<Position>,
+    root: Option<Analysis>,
+    winner: Option<Colour>,
     simulations: u32,
     moves: u32,
     samples: Vec<Sample>,
@@ -119,6 +139,9 @@ impl Game {
             nodes: vec![Node::new(0, 1.0)],
             path: Vec::new(),
             leaf: None,
+            filled: Vec::new(),
+            root: None,
+            winner: None,
             simulations: 0,
             moves: 0,
             samples: Vec::new(),
@@ -135,21 +158,55 @@ impl Game {
         self.board = Board::new(self.board.size());
         self.samples.clear();
         self.moves = 0;
+        self.winner = None;
         self.clear_tree();
     }
 
     fn clear_tree(&mut self) {
         self.nodes.clear();
         self.nodes.push(Node::new(0, 1.0));
+        self.filled.clear();
         self.simulations = 0;
         self.leaf = None;
+        self.root = None;
+    }
+
+    /// The winner, once the game is over or the analysis has decided it.
+    pub fn winner(&self) -> Option<Colour> {
+        self.winner
+    }
+
+    fn analysis(board: &Board, config: &Config) -> Analysis {
+        let position = board.position();
+        if config.analysis {
+            analyse(&position)
+        } else {
+            Analysis::none(&position)
+        }
+    }
+
+    /// Analyses the root if needed. Returns false if the game is over.
+    fn prepare_root(&mut self, config: &Config) -> bool {
+        if self.winner.is_none() {
+            self.winner = self.board.winner();
+        }
+        if self.winner.is_none() && self.root.is_none() {
+            let a = Game::analysis(&self.board, config);
+            let me = self.board.to_play();
+            match a.decided {
+                Some(true) => self.winner = Some(me),
+                Some(false) => self.winner = Some(me.other()),
+                None => self.root = Some(a),
+            }
+        }
+        self.winner.is_none()
     }
 
     /// Runs the search until it needs the network or the game is over. Plays a
     /// move each time a search finishes.
     pub fn advance(&mut self, config: &Config) -> Step {
         loop {
-            if self.board.winner().is_some() {
+            if !self.prepare_root(config) {
                 return Step::Finished;
             }
             match self.simulate(config) {
@@ -168,11 +225,15 @@ impl Game {
             }
             let mut board = self.board.clone();
             let mut idx = 0;
+            let (mut parent, mut canonical_move) = (0, 0);
             self.path.clear();
             self.path.push(0);
             while self.nodes[idx].num_children > 0 && board.winner().is_none() {
+                parent = idx;
                 idx = self.select_child(idx, config.c_puct);
-                board.play(self.nodes[idx].cell as usize);
+                let cell = self.nodes[idx].cell as usize;
+                canonical_move = board.canonical_cell(cell);
+                board.play(cell);
                 self.path.push(idx as u32);
             }
             if board.winner().is_some() {
@@ -181,9 +242,20 @@ impl Game {
                 self.simulations += 1;
                 continue;
             }
-            let position = board.position();
-            self.leaf = Some(board);
-            return Some(position);
+            let a = if idx == 0 {
+                self.root.expect("root not analysed")
+            } else if config.analysis {
+                analyse_after(&self.filled[self.nodes[parent].filled as usize], canonical_move)
+            } else {
+                Analysis::none(&board.position())
+            };
+            if let Some(to_play_wins) = a.decided {
+                self.backup(if to_play_wins { -1.0 } else { 1.0 });
+                self.simulations += 1;
+                continue;
+            }
+            self.leaf = Some((board, a));
+            return Some(a.filled);
         }
     }
 
@@ -191,17 +263,19 @@ impl Game {
     /// [`Game::advance`]: logits over canonical cells, and the value for the
     /// player to move.
     pub fn receive(&mut self, logits: &[f32], value: f32, config: &Config) {
-        let board = self.leaf.take().expect("no position waiting for evaluation");
+        let (board, a) = self.leaf.take().expect("no position waiting for evaluation");
+        let moves = a.moves;
         let idx = *self.path.last().unwrap() as usize;
         let first = self.nodes.len();
+        self.filled.push(a.filled);
 
-        let empty = board.empty();
-        let max = BitIter(empty).map(|c| logits[board.canonical_cell(c)]).fold(f32::NEG_INFINITY, f32::max);
+        // `moves` holds canonical cells; children hold real cells.
+        let max = BitIter(moves).map(|c| logits[c]).fold(f32::NEG_INFINITY, f32::max);
         let mut total = 0.0;
-        for c in BitIter(empty) {
-            let p = (logits[board.canonical_cell(c)] - max).exp();
+        for c in BitIter(moves) {
+            let p = (logits[c] - max).exp();
             total += p;
-            self.nodes.push(Node::new(c, p));
+            self.nodes.push(Node::new(board.canonical_cell(c), p));
         }
         let children = &mut self.nodes[first..];
         for child in children.iter_mut() {
@@ -222,6 +296,7 @@ impl Game {
         let node = &mut self.nodes[idx];
         node.first_child = first as u32;
         node.num_children = count;
+        node.filled = (self.filled.len() - 1) as u32;
 
         self.backup(-value);
         self.simulations += 1;
@@ -274,9 +349,8 @@ impl Game {
         for c in children {
             policy[self.board.canonical_cell(c.cell as usize)] = weight(c);
         }
-        let mut board_cells = vec![0; cells];
-        self.board.position().write_cells(&mut board_cells);
-        self.samples.push(Sample { cells: board_cells, policy, to_play: self.board.to_play() });
+        let root = self.root.expect("root not analysed");
+        self.samples.push(Sample { position: root.filled, policy, moves: root.moves, to_play: self.board.to_play() });
 
         let chosen = if self.moves < config.temperature_moves {
             let mut r = self.rng.gen::<f32>();
@@ -301,17 +375,20 @@ impl Game {
     /// Appends the finished game's samples, each valued +1 if the player to
     /// move went on to win and -1 if not.
     pub fn write_samples(&self, records: &mut Records) {
-        let winner = self.board.winner().expect("game is not over");
+        let winner = self.winner.expect("game is not over");
         for s in &self.samples {
-            records.push(&s.cells, &s.policy, if s.to_play == winner { 1.0 } else { -1.0 });
+            records.push(&s.position, &s.policy, s.moves, if s.to_play == winner { 1.0 } else { -1.0 });
         }
     }
 }
 
-/// Searches one position and returns the visit count of each move, by real cell.
+/// Searches one position and returns the visit count of each move, by real
+/// cell. Returns no moves if the game is over or the analysis decides it.
 pub fn search(board: &Board, config: &Config, evaluator: &mut impl Evaluator) -> Result<Vec<(usize, u32)>, Error> {
-    assert!(board.winner().is_none(), "game is over");
     let mut game = Game::new(board.clone(), 0);
+    if !game.prepare_root(config) {
+        return Ok(Vec::new());
+    }
     let (mut logits, mut values) = (Vec::new(), Vec::new());
     while let Some(p) = game.simulate(config) {
         evaluator.evaluate(&[p], &mut logits, &mut values)?;
@@ -342,7 +419,9 @@ pub struct SelfPlay {
 }
 
 impl SelfPlay {
-    pub fn new(size: usize, config: Config, parallel: usize, games: usize, seed: u64) -> SelfPlay {
+    /// With `graphs` set, the records also hold each sample's
+    /// [`DualGraph`](crate::graph::DualGraph).
+    pub fn new(size: usize, config: Config, parallel: usize, games: usize, seed: u64, graphs: bool) -> SelfPlay {
         let parallel = parallel.min(games).max(1);
         SelfPlay {
             config,
@@ -351,7 +430,7 @@ impl SelfPlay {
             waiting: vec![None; parallel],
             started: parallel,
             target: games,
-            records: Records::new(size),
+            records: Records::new(size, graphs),
             positions: Vec::new(),
             logits: Vec::new(),
             values: Vec::new(),
@@ -405,8 +484,8 @@ impl SelfPlay {
 
     /// The samples of the games finished since the last call.
     pub fn take_records(&mut self) -> Records {
-        let size = self.records.size;
-        std::mem::replace(&mut self.records, Records::new(size))
+        let fresh = Records::new(self.records.size, self.records.graphs.is_some());
+        std::mem::replace(&mut self.records, fresh)
     }
 
     pub fn records(&self) -> &Records {

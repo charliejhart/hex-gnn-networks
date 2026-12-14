@@ -4,7 +4,14 @@ use hex_selfplay::board::*;
 use hex_selfplay::mcts::*;
 
 fn quiet(simulations: u32) -> Config {
-    Config { simulations, c_puct: 1.5, dirichlet_alpha: 0.3, dirichlet_fraction: 0.0, temperature_moves: 0 }
+    Config {
+        simulations,
+        c_puct: 1.5,
+        dirichlet_alpha: 0.3,
+        dirichlet_fraction: 0.0,
+        temperature_moves: 0,
+        analysis: false,
+    }
 }
 
 fn best(visits: &[(usize, u32)]) -> usize {
@@ -74,7 +81,7 @@ fn network_policy_is_read_in_the_canonical_frame() {
 fn self_play_samples_are_consistent() {
     let size = 5;
     let config = Config { temperature_moves: 4, ..quiet(16) };
-    let mut sp = SelfPlay::new(size, Config { dirichlet_fraction: 0.25, ..config }, 8, 20, 3);
+    let mut sp = SelfPlay::new(size, Config { dirichlet_fraction: 0.25, ..config }, 8, 20, 3, false);
     while sp.step(&mut Uniform).unwrap() {}
     assert_eq!(sp.games_finished, 20);
     let r = sp.take_records();
@@ -109,7 +116,7 @@ fn self_play_samples_are_consistent() {
 fn last_mover_wins_each_game() {
     // In each game's last sample the player to move makes the winning move.
     let size = 4;
-    let mut sp = SelfPlay::new(size, quiet(8), 4, 10, 9);
+    let mut sp = SelfPlay::new(size, quiet(8), 4, 10, 9, false);
     while sp.step(&mut Uniform).unwrap() {}
     let r = sp.take_records();
     let cells = size * size;
@@ -119,4 +126,39 @@ fn last_mover_wins_each_game() {
             assert_eq!(r.values[i], 1.0);
         }
     }
+}
+
+#[test]
+fn self_play_with_analysis_searches_only_the_kept_moves() {
+    let size = 6;
+    let config = Config { simulations: 24, ..Config::for_size(size) };
+    let mut sp = SelfPlay::new(size, config, 8, 16, 5, true);
+    while sp.step(&mut Uniform).unwrap() {}
+    assert_eq!(sp.games_finished, 16);
+    let r = sp.take_records();
+    let cells = size * size;
+    let g = r.graphs.as_ref().unwrap();
+    assert_eq!(g.counts.len(), 2 * r.len());
+    for i in 0..r.len() {
+        let board = &r.boards[i * cells..(i + 1) * cells];
+        let policy = &r.policies[i * cells..(i + 1) * cells];
+        let moves = &r.moves[i * cells..(i + 1) * cells];
+        assert!(moves.contains(&1));
+        for c in 0..cells {
+            if moves[c] == 1 {
+                assert_eq!(board[c], EMPTY, "a move on a filled cell");
+            } else {
+                assert_eq!(policy[c], 0.0, "policy outside the searched moves");
+            }
+        }
+        assert!((policy.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn search_with_analysis_takes_an_undecided_position() {
+    let board = Board::new(5);
+    let config = Config { simulations: 50, dirichlet_fraction: 0.0, ..Config::for_size(5) };
+    let visits = search(&board, &config, &mut Uniform).unwrap();
+    assert_eq!(visits.iter().map(|v| v.1).sum::<u32>(), 49);
 }
