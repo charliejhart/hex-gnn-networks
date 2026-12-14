@@ -172,6 +172,8 @@ The centre is a winning first move on 5x5. Without the swap rule, the first play
 
 A second run used the dual graph network (DualGNN) with the analysis on, and the same settings. Its value loss (mean squared error against the game result) fell from 0.55 in generation 0 to 0.22 in generation 7. Predicting 0 for every position would give 1.0. An earlier version of the network had no normalisation in its value head and stayed at about 2.0.
 
+A third run repeated the second with the swap rule, and played each new network against the previous one and generation 0, 50 games each, after every generation. Each new network beat the previous one: by 100% after generation 1, falling to 50–54% by generations 6 and 7. Every network from generation 1 on won at least 94% against generation 0. The value loss on held-out games fell from 0.58 to 0.26, against 0.22 on the training games.
+
 ## Not done yet
 
 - The search takes one position per game per batch. It has no virtual loss, so the batch can't be larger than the number of games.
