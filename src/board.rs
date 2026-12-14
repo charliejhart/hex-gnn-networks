@@ -47,13 +47,24 @@ pub struct Geometry {
     pub row_last: Bits,
     /// Cell index after swapping row and column.
     pub transpose: [u8; 128],
+    /// The neighbours of each cell.
+    pub adjacent: [Bits; 128],
 }
 
 impl Geometry {
     const fn new(size: usize) -> Geometry {
         let cells = size * size;
-        let mut g =
-            Geometry { size, cells, all: 0, col_first: 0, col_last: 0, row_first: 0, row_last: 0, transpose: [0; 128] };
+        let mut g = Geometry {
+            size,
+            cells,
+            all: 0,
+            col_first: 0,
+            col_last: 0,
+            row_first: 0,
+            row_last: 0,
+            transpose: [0; 128],
+            adjacent: [0; 128],
+        };
         let mut row = 0;
         while row < size {
             let mut col = 0;
@@ -73,6 +84,24 @@ impl Geometry {
                     g.row_last |= bit(i);
                 }
                 g.transpose[i] = (col * size + row) as u8;
+                if col + 1 < size {
+                    g.adjacent[i] |= bit(i + 1);
+                }
+                if col > 0 {
+                    g.adjacent[i] |= bit(i - 1);
+                }
+                if row + 1 < size {
+                    g.adjacent[i] |= bit(i + size);
+                }
+                if row > 0 {
+                    g.adjacent[i] |= bit(i - size);
+                }
+                if row > 0 && col + 1 < size {
+                    g.adjacent[i] |= bit(i - size + 1);
+                }
+                if row + 1 < size && col > 0 {
+                    g.adjacent[i] |= bit(i + size - 1);
+                }
                 col += 1;
             }
             row += 1;

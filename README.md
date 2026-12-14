@@ -27,7 +27,7 @@ Adjacency is one 128-bit set per node, so building a graph is a few hundred bit 
 - **Dead cells.** A cell is dead if its neighbours in either player's Shannon graph are all joined to each other. It makes no difference who takes it.
 - **Captured cells.** Two cells are captured by a player if each is dead once the player takes the other. If the opponent takes one, the player takes the other, so the player can treat both as theirs.
 - **Filling in.** Dead and captured cells are filled in with stones, and the checks repeat until nothing changes. The filled-in position has the same value as the original.
-- **Dominated moves.** Move x dominates move y if every neighbour of y, other than x, is a neighbour of x. This test is applied in both players' graphs. The search drops a move only if a move it keeps dominates it, so a winning move is always kept.
+- **Dominated moves.** Move x dominates move y if every neighbour of y, other than x, is a neighbour of x. This test is applied in both players' graphs. The search drops a move only if another move dominates it. Of two moves that dominate each other, it keeps the lower cell. So a winning move is always kept.
 - **Decided positions.** If the filled-in position connects a player's edges, or the player to move can connect them in one move, the result is known. The search scores it without the network, and a game ends as soon as its current position is decided.
 
 Dead and captured cells stay so whatever is played elsewhere. So inside the search tree, each position starts from its parent's filled-in position and only rechecks the cells near the new stone.
@@ -46,7 +46,8 @@ The analysis finds fewer captured cells than MoHex. MoHex uses a large set of ha
 - The engine collects one such position from every game and evaluates them in one batch, so the batch size is the number of games in parallel.
 - The root gets Dirichlet noise.
 - The first moves of each game are chosen in proportion to visit counts, and later moves take the most visited child.
-- Rayon spreads the games across CPU threads.
+- After a move, the subtree of the move played is kept. The next search runs until its root has the set number of visits, counting the kept ones. At least a quarter of them are new, so the root noise still has an effect. `--reuse off` discards the tree instead.
+- Rayon spreads the games across CPU threads. In each step, one parallel pass hands each game its network output and runs its search to the next position.
 
 **Samples.** Each move gives one sample:
 - the canonical board the network saw, filled in
@@ -64,18 +65,26 @@ From `cargo run --release --example bench` on an Intel Core i5-14400F (12 thread
 | | |
 |---|---|
 | Move with win check, 11x11 random games | 26 ns |
-| Shannon graph, 11x11 board one third full | 2.1 µs (one thread) |
-| Dual graph, same positions | 2.7 µs (one thread) |
-| Inferior cell analysis from scratch, same positions | 13.4 µs (one thread) |
-| Inferior cell analysis after one move, as in the search tree | 5.1 µs (one thread) |
-| Search steps per second, 256 games of 11x11, uniform network, no analysis | 3.0 million |
-| The same, with the analysis | 0.67 million |
+| Shannon graph, 11x11 board one third full | 1.7 µs (one thread) |
+| Dual graph, same positions | 2.4 µs (one thread) |
+| Inferior cell analysis from scratch, same positions | 12.3 µs (one thread) |
+| Inferior cell analysis after one move, as in the search tree | 4.1 µs (one thread) |
+| Search steps per second, 256 games of 11x11, uniform network, no analysis | 3.9 million |
+| The same, with the analysis | 0.96 million |
+| Games per second, 11x11, 200 simulations, uniform network, with the analysis | 116 |
 
 On those 11x11 positions (81 empty cells), the analysis fills in 7.4 dead and 7.4 captured cells on average. It also drops 14.6 dominated moves. That leaves about 52 moves to search instead of 81.
 
 The Python Shannon graph builder in hex-gnn-networks takes about 270 µs, so the Rust one is about 120 times faster.
 
-These figures have no network. A ResCNN costs roughly 0.14 GFLOP per 11x11 position, so a 3070 should take tens of microseconds per position. That is an estimate, not a measurement. Even with the analysis, the search then takes a small share of the time.
+With the trained 5x5 DualGNN from the check below, on the CPU (128 games at once, 64 simulations), self-play runs at 11.5 games per second. Before the changes of 14 December 2026 it ran at 2.9 to 4.3. Three changes made the difference:
+- Keeping the subtree of the move played cut the network evaluations per game from 409 to 231.
+- libtorch's OpenMP threads spin for a while after each network call, which slowed the search threads. The engine now sets `OMP_WAIT_POLICY=PASSIVE` unless it is already set. On its own this raised evaluations per second by about 60%.
+- A neighbour table, a direct domination test and one parallel pass per step made the search about 40% faster.
+
+Splitting the games in two, so that the CPU searches one half while the network evaluates the other, was tried and removed. With a simulated GPU it was slower, because each batch was half as big.
+
+The table's figures have no network. A ResCNN costs roughly 0.14 GFLOP per 11x11 position, so a 3070 should take tens of microseconds per position. That is an estimate, not a measurement. Even with the analysis, the search then takes a small share of the time.
 
 ## Network interface
 
@@ -132,7 +141,7 @@ target/release/hex-selfplay --model gen-0000.pt --input grid --size 9 \
     --games 1000 --parallel 256 --simulations 200 --out games/
 ```
 
-Without `--model`, the engine uses a uniform network: equal priors and a value of 0. `--analysis off` turns off the inferior cell analysis, to measure what it adds. `--help` lists every option.
+Without `--model`, the engine uses a uniform network: equal priors and a value of 0. `--analysis off` turns off the inferior cell analysis, to measure what it adds. `--reuse off` discards the tree after each move. `--help` lists every option.
 
 ## A first check
 
@@ -151,9 +160,8 @@ A second run used the dual graph network (DualGNN) with the analysis on, and the
 ## Not done yet
 
 - The search takes one position per game per batch. It has no virtual loss, so the batch can't be larger than the number of games.
-- The tree is discarded after each move rather than kept for the next search.
 - The analysis has no virtual-connection search (H-search). MoHex's version of it takes milliseconds per position, which would slow self-play too much.
-- The CPU and GPU take turns. Splitting the games into two halves would let one half search while the network evaluates the other.
+- The CPU and GPU take turns. By the estimate above, this should cost only a few per cent on a GPU.
 - There is no swap rule. Without it the first player can always win with perfect play.
 - There is no match play between networks and no GTP interface yet.
 - PyTorch 2.11 marks TorchScript as deprecated in favour of `torch.export`. libtorch still loads TorchScript files.

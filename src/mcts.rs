@@ -6,6 +6,9 @@
 //! each game its result. Search within a game is sequential, so the batch size
 //! is the number of games in parallel.
 //!
+//! With `Config::reuse` on, the subtree of the move played is kept for the
+//! next search, so its visits count towards that search's simulations.
+//!
 //! A node's value is from the view of the player who moved into it, so a
 //! parent picks the child with the highest value.
 //!
@@ -22,7 +25,7 @@ use rand_distr::{Distribution, Gamma};
 use rayon::prelude::*;
 
 use crate::analysis::{analyse, analyse_after, Analysis};
-use crate::board::{BitIter, Bits, Board, Colour, Position};
+use crate::board::{bit, BitIter, Bits, Board, Colour, Position};
 use crate::records::Records;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -63,6 +66,10 @@ pub struct Config {
     pub temperature_moves: u32,
     /// Run the inferior cell analysis on each new position.
     pub analysis: bool,
+    /// Keep the subtree of the move played. The next search then runs until
+    /// its root has `simulations` visits, counting the kept ones, but always
+    /// runs at least a quarter of them afresh so that the root noise matters.
+    pub reuse: bool,
 }
 
 impl Config {
@@ -77,6 +84,7 @@ impl Config {
             dirichlet_fraction: 0.25,
             temperature_moves: (size * size / 8).max(1) as u32,
             analysis: true,
+            reuse: true,
         }
     }
 }
@@ -126,6 +134,7 @@ pub struct Game {
     filled: Vec<Position>,
     root: Option<Analysis>,
     winner: Option<Colour>,
+    /// Simulations run in this search, not counting visits kept from the last.
     simulations: u32,
     moves: u32,
     samples: Vec<Sample>,
@@ -217,10 +226,16 @@ impl Game {
     }
 
     /// Runs simulations until one needs the network, which returns its
-    /// position, or the search has run `config.simulations`, which returns None.
+    /// position, or the search is complete, which returns None. The search is
+    /// complete when the root has `config.simulations` visits and at least a
+    /// quarter of them came from this search.
     fn simulate(&mut self, config: &Config) -> Option<Position> {
         loop {
-            if self.simulations >= config.simulations && self.nodes[0].num_children > 0 {
+            let root = &self.nodes[0];
+            if root.num_children > 0
+                && root.visits >= config.simulations
+                && self.simulations >= config.simulations.div_ceil(4)
+            {
                 return None;
             }
             let mut board = self.board.clone();
@@ -281,25 +296,68 @@ impl Game {
         for child in children.iter_mut() {
             child.prior /= total;
         }
-        if idx == 0 && config.dirichlet_fraction > 0.0 {
-            let gamma = Gamma::new(config.dirichlet_alpha, 1.0).expect("dirichlet_alpha must be positive");
-            let noise: Vec<f32> = (0..children.len()).map(|_| gamma.sample(&mut self.rng)).collect();
-            let sum: f32 = noise.iter().sum();
-            if sum > 0.0 {
-                let frac = config.dirichlet_fraction;
-                for (child, n) in children.iter_mut().zip(noise) {
-                    child.prior = (1.0 - frac) * child.prior + frac * n / sum;
-                }
-            }
-        }
         let count = (self.nodes.len() - first) as u8;
         let node = &mut self.nodes[idx];
         node.first_child = first as u32;
         node.num_children = count;
         node.filled = (self.filled.len() - 1) as u32;
+        if idx == 0 {
+            self.add_noise(config);
+        }
 
         self.backup(-value);
         self.simulations += 1;
+    }
+
+    /// Mixes Dirichlet noise into the priors of the root's children.
+    fn add_noise(&mut self, config: &Config) {
+        if config.dirichlet_fraction <= 0.0 {
+            return;
+        }
+        let root = self.nodes[0];
+        let first = root.first_child as usize;
+        let children = &mut self.nodes[first..first + root.num_children as usize];
+        let gamma = Gamma::new(config.dirichlet_alpha, 1.0).expect("dirichlet_alpha must be positive");
+        let noise: Vec<f32> = (0..children.len()).map(|_| gamma.sample(&mut self.rng)).collect();
+        let sum: f32 = noise.iter().sum();
+        if sum > 0.0 {
+            let frac = config.dirichlet_fraction;
+            for (child, n) in children.iter_mut().zip(noise) {
+                child.prior = (1.0 - frac) * child.prior + frac * n / sum;
+            }
+        }
+    }
+
+    /// Makes node `idx`, a child of the root, the new root, keeping its
+    /// subtree. The board must already have the child's move played.
+    fn reuse_subtree(&mut self, idx: usize, config: &Config) {
+        // Copy the subtree breadth first, so each node's children stay together.
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        let mut filled = Vec::with_capacity(self.filled.len());
+        nodes.push(self.nodes[idx]);
+        let mut i = 0;
+        while i < nodes.len() {
+            let node = nodes[i];
+            if node.num_children > 0 {
+                let first = node.first_child as usize;
+                nodes[i].first_child = nodes.len() as u32;
+                nodes[i].filled = filled.len() as u32;
+                filled.push(self.filled[node.filled as usize]);
+                nodes.extend_from_slice(&self.nodes[first..first + node.num_children as usize]);
+            }
+            i += 1;
+        }
+        let root = nodes[0];
+        let first = root.first_child as usize;
+        let moves = nodes[first..first + root.num_children as usize]
+            .iter()
+            .fold(0, |m, c| m | bit(self.board.canonical_cell(c.cell as usize)));
+        self.root = Some(Analysis { filled: filled[0], moves, decided: None, dead: 0, captured: 0 });
+        self.nodes = nodes;
+        self.filled = filled;
+        self.simulations = 0;
+        self.leaf = None;
+        self.add_noise(config);
     }
 
     fn select_child(&self, idx: usize, c_puct: f32) -> usize {
@@ -352,24 +410,29 @@ impl Game {
         let root = self.root.expect("root not analysed");
         self.samples.push(Sample { position: root.filled, policy, moves: root.moves, to_play: self.board.to_play() });
 
-        let chosen = if self.moves < config.temperature_moves {
+        let pick = if self.moves < config.temperature_moves {
             let mut r = self.rng.gen::<f32>();
-            let mut pick = children[children.len() - 1];
-            for c in children {
+            let mut pick = children.len() - 1;
+            for (i, c) in children.iter().enumerate() {
                 r -= weight(c);
                 if r < 0.0 {
-                    pick = *c;
+                    pick = i;
                     break;
                 }
             }
             pick
         } else {
             // max_by_key keeps the last maximum; reverse so ties go to the first.
-            *children.iter().rev().max_by_key(|c| c.visits).unwrap()
+            children.iter().enumerate().rev().max_by_key(|(_, c)| c.visits).unwrap().0
         };
-        self.board.play(chosen.cell as usize);
+        let chosen = first + pick;
+        self.board.play(self.nodes[chosen].cell as usize);
         self.moves += 1;
-        self.clear_tree();
+        if config.reuse && self.nodes[chosen].num_children > 0 {
+            self.reuse_subtree(chosen, config);
+        } else {
+            self.clear_tree();
+        }
     }
 
     /// Appends the finished game's samples, each valued +1 if the player to
@@ -407,6 +470,7 @@ pub struct SelfPlay {
     config: Config,
     games: Vec<Game>,
     active: Vec<bool>,
+    /// Each waiting game's index in `positions`.
     waiting: Vec<Option<usize>>,
     started: usize,
     target: usize,
@@ -439,12 +503,28 @@ impl SelfPlay {
         }
     }
 
-    /// Advances every game to its next evaluation and runs one batch. Returns
-    /// false once all games are finished.
+    /// Evaluates the waiting positions in one batch, then, in one parallel
+    /// pass, hands each game its result and advances it to its next
+    /// evaluation. Returns false once all games are finished.
     pub fn step(&mut self, evaluator: &mut impl Evaluator) -> Result<bool, Error> {
-        let config = &self.config;
-        let steps: Vec<Option<Step>> =
-            self.games.par_iter_mut().zip(&self.active).map(|(g, &active)| active.then(|| g.advance(config))).collect();
+        let cells = self.positions.first().map_or(0, |p| p.geometry().cells);
+        if !self.positions.is_empty() {
+            evaluator.evaluate(&self.positions, &mut self.logits, &mut self.values)?;
+            self.evaluations += self.positions.len() as u64;
+        }
+        let (logits, values, config) = (&self.logits, &self.values, &self.config);
+        let steps: Vec<Option<Step>> = self
+            .games
+            .par_iter_mut()
+            .zip(&mut self.waiting)
+            .zip(&self.active)
+            .map(|((g, w), &active)| {
+                if let Some(k) = w.take() {
+                    g.receive(&logits[k * cells..(k + 1) * cells], values[k], config);
+                }
+                active.then(|| g.advance(config))
+            })
+            .collect();
 
         self.positions.clear();
         for (i, step) in steps.into_iter().enumerate() {
@@ -466,20 +546,7 @@ impl SelfPlay {
                 None => {}
             }
         }
-        if self.positions.is_empty() {
-            return Ok(self.active.iter().any(|&a| a));
-        }
-
-        evaluator.evaluate(&self.positions, &mut self.logits, &mut self.values)?;
-        self.evaluations += self.positions.len() as u64;
-        let cells = self.positions[0].geometry().cells;
-        let (logits, values, config) = (&self.logits, &self.values, &self.config);
-        self.games.par_iter_mut().zip(&mut self.waiting).for_each(|(g, w)| {
-            if let Some(k) = w.take() {
-                g.receive(&logits[k * cells..(k + 1) * cells], values[k], config);
-            }
-        });
-        Ok(true)
+        Ok(!self.positions.is_empty() || self.active.contains(&true))
     }
 
     /// The samples of the games finished since the last call.
@@ -490,5 +557,58 @@ impl SelfPlay {
 
     pub fn records(&self) -> &Records {
         &self.records
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks the tree between simulations: each expanded node has one visit
+    /// for its own evaluation plus its children's, and the root's children are
+    /// the root analysis's moves.
+    fn check_tree(game: &Game) {
+        for (i, node) in game.nodes.iter().enumerate() {
+            if node.num_children > 0 {
+                let first = node.first_child as usize;
+                assert!(first > i);
+                let children = &game.nodes[first..first + node.num_children as usize];
+                assert_eq!(node.visits, 1 + children.iter().map(|c| c.visits).sum::<u32>(), "node {i}");
+            }
+        }
+        let (Some(root), position) = (game.root, game.board.position()) else { return };
+        assert_eq!(root.filled.mine & position.mine, position.mine);
+        assert_eq!(root.filled.theirs & position.theirs, position.theirs);
+        assert_eq!(root.moves & !root.filled.empty(), 0, "a move on a filled cell");
+        let node = game.nodes[0];
+        if node.num_children > 0 {
+            let first = node.first_child as usize;
+            let cells = game.nodes[first..first + node.num_children as usize]
+                .iter()
+                .fold(0, |m, c| m | bit(game.board.canonical_cell(c.cell as usize)));
+            assert_eq!(cells, root.moves);
+        }
+    }
+
+    #[test]
+    fn reused_trees_stay_consistent() {
+        for size in [4, 5, 6] {
+            let config = Config { simulations: 40, ..Config::for_size(size) };
+            for seed in 0..5 {
+                let mut game = Game::new(Board::new(size), seed);
+                let (mut logits, mut values) = (Vec::new(), Vec::new());
+                let mut reused = 0;
+                while let Step::Evaluate(p) = game.advance(&config) {
+                    check_tree(&game);
+                    if game.simulations == 0 && game.nodes[0].visits > 0 {
+                        reused += 1;
+                    }
+                    Uniform.evaluate(&[p], &mut logits, &mut values).unwrap();
+                    game.receive(&logits, values[0], &config);
+                }
+                assert!(game.winner().is_some());
+                assert!(reused > 0, "size {size} seed {seed}: no subtree was kept");
+            }
+        }
     }
 }

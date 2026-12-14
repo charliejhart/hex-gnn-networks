@@ -25,9 +25,10 @@
 //!
 //! Filling in repeats until nothing changes. A filled-in position has the same
 //! value as the original, and so does each move played into it, so the moves
-//! of the filled-in position are enough. Of those, a move is dropped only if a
-//! move that is kept dominates it. This keeps a winning move whenever one
-//! exists. The analysis also reports a result when the filled-in position
+//! of the filled-in position are enough. Of those, a move is dropped only if
+//! another move dominates it, and of two moves that dominate each other the
+//! lower cell is kept. This keeps a winning move whenever one exists. The
+//! analysis also reports a result when the filled-in position
 //! connects one player's edges, or when the player to move can connect them
 //! in one move.
 
@@ -179,36 +180,34 @@ impl State {
     }
 }
 
-/// Moves of `moves` that no kept move dominates in `adj`.
+/// Moves of `moves` that no other move of `moves` dominates in `adj`, where
+/// a tie between two moves that dominate each other goes to the lower cell.
 ///
 /// If x dominates y then y has no more neighbours than x, and the same number
-/// only when their neighbourhoods are equal. So taking moves by decreasing
-/// degree, then by cell, visits a dominating move before the moves it
-/// dominates.
+/// only when y also dominates x. So a dropped move is dominated by a move with
+/// more neighbours, or with as many and a lower cell. Following those
+/// dominators from a dropped move must end at a kept move, which is at least
+/// as good as every move on the way.
 fn undominated(adj: &Adjacency, moves: Bits) -> Bits {
-    let mut by_degree = [0 as Bits; 129];
-    let mut max = 0;
-    for c in BitIter(moves) {
-        let d = adj[c].count_ones() as usize;
-        by_degree[d] |= bit(c);
-        max = max.max(d);
-    }
-    let mut kept: Bits = 0;
-    for y in (0..=max).rev().flat_map(|d| BitIter(by_degree[d])) {
+    let mut kept = moves;
+    for y in BitIter(moves) {
         // x dominates y exactly when every neighbour a of y other than x is
-        // a neighbour of x, that is, when x is a or a neighbour of a.
+        // a neighbour of x, that is, when x is a or a neighbour of a. A move
+        // with no neighbours does nothing, so every other move dominates it.
         let ny = adj[y];
-        let mut dominators = kept;
+        let mut dominators = moves & !bit(y);
         for a in BitIter(ny) {
             dominators &= adj[a] | bit(a);
             if dominators == 0 {
                 break;
             }
         }
-        // A move with no neighbours does nothing, so any kept move beats it.
-        let dominated = dominators != 0;
-        if !dominated {
-            kept |= bit(y);
+        let degree = ny.count_ones();
+        if BitIter(dominators).any(|x| {
+            let d = adj[x].count_ones();
+            d > degree || (d == degree && x < y)
+        }) {
+            kept &= !bit(y);
         }
     }
     kept

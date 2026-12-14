@@ -27,16 +27,15 @@ pub const LAST: usize = 127;
 pub fn shannon_adjacency(g: &Geometry, short: Bits, empty: Bits, first: Bits, last: Bits) -> [Bits; 128] {
     let mut adj = [0 as Bits; 128];
     for c in BitIter(empty) {
-        let mut row = g.neighbours(bit(c)) & empty;
-        if first & bit(c) != 0 {
-            row |= bit(FIRST);
-            adj[FIRST] |= bit(c);
-        }
-        if last & bit(c) != 0 {
-            row |= bit(LAST);
-            adj[LAST] |= bit(c);
-        }
-        adj[c] |= row;
+        adj[c] = g.adjacent[c] & empty;
+    }
+    adj[FIRST] = first & empty;
+    adj[LAST] = last & empty;
+    for c in BitIter(adj[FIRST]) {
+        adj[c] |= bit(FIRST);
+    }
+    for c in BitIter(adj[LAST]) {
+        adj[c] |= bit(LAST);
     }
     let mut rest = short;
     while rest != 0 {
@@ -184,7 +183,7 @@ impl DualGraph {
                 }
             }
             for c in BitIter(empty) {
-                for d in BitIter(g.neighbours(bit(c)) & empty & !(bit(c) - 1)) {
+                for d in BitIter(g.adjacent[c] & empty & !(bit(c) - 1)) {
                     self.edge(node[c], node[d], etype);
                 }
             }

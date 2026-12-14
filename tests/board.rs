@@ -13,6 +13,7 @@ fn neighbours_match_the_hex_grid() {
         for cell in 0..g.cells {
             let got: Vec<usize> = BitIter(g.neighbours(bit(cell))).collect();
             assert_eq!(got, naive_neighbours(size, cell), "size {size} cell {cell}");
+            assert_eq!(g.adjacent[cell], g.neighbours(bit(cell)), "size {size} cell {cell}");
         }
     }
 }

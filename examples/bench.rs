@@ -123,17 +123,20 @@ fn per_position(size: usize) {
     );
 }
 
-fn search(size: usize, analysis: bool) {
-    let config = Config { simulations: 200, analysis, ..Config::for_size(size) };
+fn search(size: usize, analysis: bool, reuse: bool) {
+    let config = Config { simulations: 200, analysis, reuse, ..Config::for_size(size) };
     let mut sp = SelfPlay::new(size, config, 256, 256, 0, false);
     let start = Instant::now();
     while sp.step(&mut Uniform).unwrap() {}
     let secs = start.elapsed().as_secs_f64();
+    let on = |b: bool| if b { "on " } else { "off" };
     println!(
-        "{size}x{size} self-play, 256 games, 200 simulations, uniform network, analysis {}: {:.0} evaluations/s ({} threads)",
-        if analysis { "on" } else { "off" },
+        "  analysis {}, reuse {}: {:6.1} games/s, {:7.0} evaluations/s, {:5.1} evaluations per move",
+        on(analysis),
+        on(reuse),
+        sp.games_finished as f64 / secs,
         sp.evaluations as f64 / secs,
-        rayon::current_num_threads()
+        sp.evaluations as f64 / sp.records().len() as f64,
     );
 }
 
@@ -142,8 +145,13 @@ fn main() {
     random_games(9, 200_000);
     per_position(11);
     per_position(9);
-    for analysis in [false, true] {
-        search(9, analysis);
-        search(11, analysis);
+    for size in [9, 11] {
+        println!(
+            "{size}x{size} self-play, 256 games, 200 simulations, uniform network, {} threads:",
+            rayon::current_num_threads()
+        );
+        for (analysis, reuse) in [(false, false), (true, false), (true, true)] {
+            search(size, analysis, reuse);
+        }
     }
 }

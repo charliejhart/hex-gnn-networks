@@ -25,6 +25,7 @@ Plays self-play games and writes training samples to DIR as .npy chunks.
   --chunk-games N       games per output chunk (default 100)
   --analysis on|off     fill in dead and captured cells, prune dominated
                         moves and end decided games (default on)
+  --reuse on|off        keep the subtree of each move played (default on)
   --seed N              random seed (default 0)
 ";
 
@@ -62,6 +63,14 @@ fn parse_args() -> Result<Args, Error> {
         }
     }
 
+    fn switch(name: &str, v: Option<String>) -> Result<bool, Error> {
+        match v.as_deref() {
+            None | Some("on") => Ok(true),
+            Some("off") => Ok(false),
+            Some(other) => Err(format!("--{name} must be on or off, not {other:?}").into()),
+        }
+    }
+
     let size = num("size", take("size"), 9usize)?;
     if !(1..=hex_selfplay::board::MAX_SIZE).contains(&size) {
         return Err(format!("--size must be 1 to {}", hex_selfplay::board::MAX_SIZE).into());
@@ -73,11 +82,8 @@ fn parse_args() -> Result<Args, Error> {
         dirichlet_alpha: num("dirichlet-alpha", take("dirichlet-alpha"), defaults.dirichlet_alpha)?,
         dirichlet_fraction: num("dirichlet-fraction", take("dirichlet-fraction"), defaults.dirichlet_fraction)?,
         temperature_moves: num("temperature-moves", take("temperature-moves"), defaults.temperature_moves)?,
-        analysis: match take("analysis").as_deref() {
-            None | Some("on") => true,
-            Some("off") => false,
-            Some(other) => return Err(format!("--analysis must be on or off, not {other:?}").into()),
-        },
+        analysis: switch("analysis", take("analysis"))?,
+        reuse: switch("reuse", take("reuse"))?,
     };
     let input = match take("input").as_deref() {
         None | Some("grid") => Input::Grid,
@@ -144,8 +150,24 @@ fn run(args: Args, evaluator: &mut impl Evaluator) -> Result<(), Error> {
     write(&mut selfplay, finished, &mut chunk)
 }
 
+/// libtorch's OpenMP threads spin for a while after each network call, which
+/// slows the search threads that run next. On the CPU this cost a third of
+/// the speed. OpenMP reads OMP_WAIT_POLICY when it loads, before `main`, so
+/// if the variable is unset this restarts the program with it set to PASSIVE.
+fn restart_with_passive_openmp() -> Result<(), Error> {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("OMP_WAIT_POLICY").is_some() {
+        return Ok(());
+    }
+    let error = std::process::Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .env("OMP_WAIT_POLICY", "PASSIVE")
+        .exec();
+    Err(error.into())
+}
+
 fn main() {
-    let result = parse_args().and_then(|args| match &args.model {
+    let result = restart_with_passive_openmp().and_then(|()| parse_args()).and_then(|args| match &args.model {
         None => run(args, &mut Uniform),
         Some(path) => {
             let mut net = TorchNet::load(path, args.input, args.device)?;

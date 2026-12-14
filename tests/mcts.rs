@@ -11,6 +11,7 @@ fn quiet(simulations: u32) -> Config {
         dirichlet_fraction: 0.0,
         temperature_moves: 0,
         analysis: false,
+        reuse: false,
     }
 }
 
@@ -79,9 +80,15 @@ fn network_policy_is_read_in_the_canonical_frame() {
 
 #[test]
 fn self_play_samples_are_consistent() {
+    for reuse in [false, true] {
+        samples_are_consistent(reuse);
+    }
+}
+
+fn samples_are_consistent(reuse: bool) {
     let size = 5;
-    let config = Config { temperature_moves: 4, ..quiet(16) };
-    let mut sp = SelfPlay::new(size, Config { dirichlet_fraction: 0.25, ..config }, 8, 20, 3, false);
+    let config = Config { temperature_moves: 4, dirichlet_fraction: 0.25, reuse, ..quiet(16) };
+    let mut sp = SelfPlay::new(size, config, 8, 20, 3, false);
     while sp.step(&mut Uniform).unwrap() {}
     assert_eq!(sp.games_finished, 20);
     let r = sp.take_records();
@@ -161,4 +168,18 @@ fn search_with_analysis_takes_an_undecided_position() {
     let config = Config { simulations: 50, dirichlet_fraction: 0.0, ..Config::for_size(5) };
     let visits = search(&board, &config, &mut Uniform).unwrap();
     assert_eq!(visits.iter().map(|v| v.1).sum::<u32>(), 49);
+}
+
+#[test]
+fn reuse_saves_evaluations() {
+    let size = 6;
+    let run = |reuse: bool| {
+        let config = Config { simulations: 32, reuse, ..Config::for_size(size) };
+        let mut sp = SelfPlay::new(size, config, 8, 8, 2, false);
+        while sp.step(&mut Uniform).unwrap() {}
+        let moves = sp.records().len() as f64;
+        sp.evaluations as f64 / moves
+    };
+    let (without, with) = (run(false), run(true));
+    assert!(with < 0.9 * without, "evaluations per move: {with} with reuse, {without} without");
 }
