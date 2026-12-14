@@ -249,6 +249,21 @@ impl Board {
         self.to_play = self.to_play.other();
     }
 
+    /// Whether the swap rule applies: Black to move after White's first stone.
+    pub fn can_swap(&self) -> bool {
+        self.to_play == Colour::Black && self.stones[1] == 0 && self.stones[0].count_ones() == 1
+    }
+
+    /// Black takes White's first stone instead of playing a move. The stone
+    /// becomes Black's, reflected in the long diagonal so that it stands the
+    /// same way to Black's edges, and White is to move. The player to move
+    /// then sees the same canonical position as before the swap.
+    pub fn swap(&mut self) {
+        assert!(self.can_swap(), "the swap rule does not apply");
+        let cell = self.stones[0].trailing_zeros() as usize;
+        *self = Board::from_stones(self.size(), 0, bit(self.geometry.transpose[cell] as usize), Colour::White);
+    }
+
     /// Maps a cell between the real board and the canonical frame of the
     /// player to move. The map is its own inverse.
     #[inline]

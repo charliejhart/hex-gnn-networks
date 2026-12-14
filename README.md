@@ -49,7 +49,13 @@ The analysis finds fewer captured cells than MoHex. MoHex uses a large set of ha
 - After a move, the subtree of the move played is kept. The next search runs until its root has the set number of visits, counting the kept ones. At least a quarter of them are new, so the root noise still has an effect. `--reuse off` discards the tree instead.
 - Rayon spreads the games across CPU threads. In each step, one parallel pass hands each game its network output and runs its search to the next position.
 
-**Samples.** Each move gives one sample:
+**Swap rule.** Games use the swap rule unless `--swap off` is given. After White's first stone, Black may swap instead of playing a move: the stone becomes Black's, reflected in the long diagonal, and White moves next. Without the swap rule the first player wins with perfect play.
+- The player to move sees the same canonical position after a swap as before it. So the network needs no extra output.
+- In the search, the swap is one more child of Black's first turn. It gets the same prior as the network's favourite move.
+- If the analysis decides the position at that turn, Black wins: Black can choose whichever side wins it.
+- A test checks against an exact solver that Black swaps exactly the winning first moves on 3x3.
+
+**Samples.** Each move gives one sample, except a swap. A swap leaves the canonical position unchanged, and White's next turn gives the sample for it:
 - the canonical board the network saw, filled in
 - the share of root visits for each cell
 - the moves the search considered, which training uses to mask the policy
@@ -141,6 +147,15 @@ target/release/hex-selfplay --model gen-0000.pt --input grid --size 9 \
     --games 1000 --parallel 256 --simulations 200 --out games/
 ```
 
+To play one network against another:
+
+```
+target/release/hex-selfplay --model gen-0010.pt --opponent gen-0000.pt --input grid --size 9 \
+    --games 100 --simulations 200
+```
+
+It prints one line of JSON from `--model`'s side, for example `{"games": 100, "wins": 71, "games_as_white": 50, "wins_as_white": 38}`. The games come in pairs that start from the same first move for White, with the colours swapped. The first moves are the cells in a random order. After that both sides play their most visited move, without noise. `--opponent uniform` plays against the search with uniform priors.
+
 Without `--model`, the engine uses a uniform network: equal priors and a value of 0. `--analysis off` turns off the inferior cell analysis, to measure what it adds. `--reuse off` discards the tree after each move. `--help` lists every option.
 
 ## A first check
@@ -162,6 +177,5 @@ A second run used the dual graph network (DualGNN) with the analysis on, and the
 - The search takes one position per game per batch. It has no virtual loss, so the batch can't be larger than the number of games.
 - The analysis has no virtual-connection search (H-search). MoHex's version of it takes milliseconds per position, which would slow self-play too much.
 - The CPU and GPU take turns. By the estimate above, this should cost only a few per cent on a GPU.
-- There is no swap rule. Without it the first player can always win with perfect play.
-- There is no match play between networks and no GTP interface yet.
+- There is no GTP interface yet, so the engine cannot play MoHex directly.
 - PyTorch 2.11 marks TorchScript as deprecated in favour of `torch.export`. libtorch still loads TorchScript files.

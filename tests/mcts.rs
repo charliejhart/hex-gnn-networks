@@ -12,6 +12,7 @@ fn quiet(simulations: u32) -> Config {
         temperature_moves: 0,
         analysis: false,
         reuse: false,
+        swap: false,
     }
 }
 
@@ -76,6 +77,91 @@ fn network_policy_is_read_in_the_canonical_frame() {
     board.play(0);
     // Black to move: canonical cell 7 is real cell 11 (row 2, col 1).
     assert_eq!(best(&search(&board, &quiet(2), &mut Prefers(canonical)).unwrap()), 11);
+}
+
+/// Whether the player to move wins with perfect play, without the swap rule.
+fn wins(board: &Board, memo: &mut std::collections::HashMap<(Bits, Bits, bool), bool>) -> bool {
+    let key = (board.stones(Colour::White), board.stones(Colour::Black), board.to_play() == Colour::White);
+    if let Some(&w) = memo.get(&key) {
+        return w;
+    }
+    let w = BitIter(board.empty()).any(|c| {
+        let mut b = board.clone();
+        b.play(c);
+        b.winner().is_some() || !wins(&b, memo)
+    });
+    memo.insert(key, w);
+    w
+}
+
+/// Equal logits and the exact value of each position.
+struct Exact(std::collections::HashMap<(Bits, Bits, bool), bool>);
+
+impl Evaluator for Exact {
+    fn evaluate(&mut self, positions: &[Position], logits: &mut Vec<f32>, values: &mut Vec<f32>) -> Result<(), Error> {
+        Uniform.evaluate(positions, logits, values)?;
+        for (v, p) in values.iter_mut().zip(positions) {
+            // The player to move connects the columns, as White does.
+            let board = Board::from_stones(p.size as usize, p.mine, p.theirs, Colour::White);
+            *v = if wins(&board, &mut self.0) { 1.0 } else { -1.0 };
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn black_swaps_exactly_the_winning_openings() {
+    let size = 3;
+    let mut memo = std::collections::HashMap::new();
+    let mut exact = Exact(std::collections::HashMap::new());
+    let config = Config { swap: true, ..quiet(200) };
+    let (mut swapped, mut kept) = (0, 0);
+    for cell in 0..size * size {
+        let mut board = Board::new(size);
+        board.play(cell);
+        let opening_wins = !wins(&board, &mut memo);
+        let visits = search(&board, &config, &mut exact).unwrap();
+        let swaps = best(&visits) == SWAP;
+        assert_eq!(swaps, opening_wins, "opening {cell}");
+        if swaps {
+            swapped += 1;
+        } else {
+            kept += 1;
+        }
+    }
+    // Both kinds of opening occur on 3x3.
+    assert!(swapped > 0 && kept > 0);
+}
+
+#[test]
+fn self_play_with_the_swap_rule() {
+    let size = 4;
+    let cells = size * size;
+    let config = Config { swap: true, temperature_moves: 4, dirichlet_fraction: 0.25, ..quiet(32) };
+    let mut sp = SelfPlay::new(size, config, 8, 40, 11, false);
+    while sp.step(&mut Uniform).unwrap() {}
+    let r = sp.take_records();
+    let mut swaps = 0;
+    for i in 0..r.len() {
+        let board = &r.boards[i * cells..(i + 1) * cells];
+        let policy = &r.policies[i * cells..(i + 1) * cells];
+        assert!((policy.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        let stones = board.iter().filter(|&&v| v != EMPTY).count();
+        if stones == 0 {
+            continue;
+        }
+        let previous = r.boards[(i - 1) * cells..i * cells].iter().filter(|&&v| v != EMPTY).count();
+        if stones == 1 && previous == 0 && r.values[i] == r.values[i - 1] {
+            // After White's first stone the same player gave both samples, so
+            // Black swapped and White is to move. The board looks the same as
+            // for Black's own turn, with one opposing stone.
+            swaps += 1;
+            assert_eq!(board.iter().filter(|&&v| v == THEIRS).count(), 1);
+        } else {
+            assert_eq!(r.values[i], -r.values[i - 1]);
+        }
+    }
+    assert!(swaps > 0, "no game used the swap");
 }
 
 #[test]
@@ -182,4 +268,29 @@ fn reuse_saves_evaluations() {
     };
     let (without, with) = (run(false), run(true));
     assert!(with < 0.9 * without, "evaluations per move: {with} with reuse, {without} without");
+}
+
+#[test]
+fn equal_networks_split_each_pair_of_match_games() {
+    // Both sides search the same way, so the two games of a pair are the same
+    // game with the colours swapped, and each side wins one.
+    let config = Config { simulations: 24, ..Config::for_size(5) };
+    let mut m = Match::new(5, config, 7, 30, 1);
+    while m.step(&mut Uniform, &mut Uniform).unwrap() {}
+    let r = m.result;
+    assert_eq!((r.games, r.wins, r.games_as_white), (30, 15, 15));
+}
+
+#[test]
+fn a_perfect_black_wins_every_game_with_the_swap_rule() {
+    // With the swap rule the second player wins 3x3 with perfect play: Black
+    // swaps a winning first move and answers a losing one.
+    let config = Config { simulations: 200, swap: true, ..quiet(200) };
+    let mut m = Match::new(3, config, 8, 18, 2);
+    let mut exact = Exact(std::collections::HashMap::new());
+    while m.step(&mut exact, &mut Uniform).unwrap() {}
+    let r = m.result;
+    assert_eq!(r.games, 18);
+    assert_eq!(r.games_as_white, 9);
+    assert_eq!(r.wins - r.wins_as_white, 9, "{r:?}");
 }

@@ -122,3 +122,26 @@ fn grid_features_match_cells_and_edges() {
         }
     }
 }
+
+#[test]
+fn swap_keeps_the_canonical_position() {
+    for size in 1..=MAX_SIZE {
+        let g = Geometry::get(size);
+        for cell in 0..g.cells {
+            let mut board = Board::new(size);
+            assert!(!board.can_swap());
+            board.play(cell);
+            if board.winner().is_some() {
+                continue;
+            }
+            assert!(board.can_swap());
+            let before = board.position();
+            board.swap();
+            assert_eq!(board.to_play(), Colour::White);
+            assert_eq!(board.stones(Colour::White), 0);
+            assert_eq!(board.stones(Colour::Black), bit(g.transpose[cell] as usize));
+            assert_eq!(board.position(), before);
+            assert!(!board.can_swap());
+        }
+    }
+}

@@ -1,15 +1,22 @@
-//! Plays self-play games with a TorchScript network and writes the samples.
+//! Plays self-play games with a TorchScript network and writes the samples,
+//! or plays two networks against each other.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use hex_selfplay::mcts::{Config, Error, Evaluator, SelfPlay, Uniform};
+use hex_selfplay::board::Position;
+use hex_selfplay::mcts::{Config, Error, Evaluator, Match, SelfPlay, Uniform};
 use hex_selfplay::net::{Input, TorchNet};
 
 const USAGE: &str = "\
 Usage: hex-selfplay --out DIR [options]
+       hex-selfplay --opponent PATH|uniform [options]
 
 Plays self-play games and writes training samples to DIR as .npy chunks.
+With --opponent, plays --model against the opponent instead and prints the
+result as one line of JSON, from --model's side. The games come in pairs
+that start from the same first move with the colours swapped, and neither
+side uses noise or chooses moves at random.
 
   --model PATH          TorchScript network (default: uniform priors, value 0)
   --input grid|graph|dual  the network's input kind (default grid)
@@ -26,13 +33,18 @@ Plays self-play games and writes training samples to DIR as .npy chunks.
   --analysis on|off     fill in dead and captured cells, prune dominated
                         moves and end decided games (default on)
   --reuse on|off        keep the subtree of each move played (default on)
+  --swap on|off         play with the swap rule (default on)
+  --opponent PATH|uniform  play a match against this network
+  --opponent-input grid|graph|dual  the opponent's input kind (default --input)
   --seed N              random seed (default 0)
 ";
 
 struct Args {
-    out: PathBuf,
+    out: Option<PathBuf>,
     model: Option<PathBuf>,
     input: Input,
+    opponent: Option<PathBuf>,
+    opponent_input: Input,
     device: tch::Device,
     size: usize,
     games: usize,
@@ -84,13 +96,19 @@ fn parse_args() -> Result<Args, Error> {
         temperature_moves: num("temperature-moves", take("temperature-moves"), defaults.temperature_moves)?,
         analysis: switch("analysis", take("analysis"))?,
         reuse: switch("reuse", take("reuse"))?,
+        swap: switch("swap", take("swap"))?,
     };
-    let input = match take("input").as_deref() {
-        None | Some("grid") => Input::Grid,
-        Some("graph") => Input::Graph,
-        Some("dual") => Input::Dual,
-        Some(other) => return Err(format!("--input must be grid, graph or dual, not {other:?}").into()),
-    };
+    fn input_kind(name: &str, v: Option<String>, default: Input) -> Result<Input, Error> {
+        match v.as_deref() {
+            None => Ok(default),
+            Some("grid") => Ok(Input::Grid),
+            Some("graph") => Ok(Input::Graph),
+            Some("dual") => Ok(Input::Dual),
+            Some(other) => Err(format!("--{name} must be grid, graph or dual, not {other:?}").into()),
+        }
+    }
+    let input = input_kind("input", take("input"), Input::Grid)?;
+    let opponent_input = input_kind("opponent-input", take("opponent-input"), input)?;
     let device = match take("device").as_deref() {
         None => tch::Device::cuda_if_available(),
         Some("cpu") => tch::Device::Cpu,
@@ -98,9 +116,11 @@ fn parse_args() -> Result<Args, Error> {
         Some(other) => return Err(format!("--device must be cpu or cuda, not {other:?}").into()),
     };
     let args = Args {
-        out: take("out").map(PathBuf::from).ok_or(format!("--out is required\n\n{USAGE}"))?,
+        out: take("out").map(PathBuf::from),
         model: take("model").map(PathBuf::from),
         input,
+        opponent: take("opponent").map(PathBuf::from),
+        opponent_input,
         device,
         size,
         games: num("games", take("games"), 1000)?,
@@ -112,11 +132,51 @@ fn parse_args() -> Result<Args, Error> {
     if let Some(unknown) = pairs.keys().next() {
         return Err(format!("unknown option --{unknown}\n\n{USAGE}").into());
     }
+    if args.out.is_none() && args.opponent.is_none() {
+        return Err(format!("--out is required\n\n{USAGE}").into());
+    }
     Ok(args)
 }
 
-fn run(args: Args, evaluator: &mut impl Evaluator) -> Result<(), Error> {
-    std::fs::create_dir_all(&args.out)?;
+/// A TorchScript network, or uniform priors and a value of 0.
+enum Net {
+    Uniform,
+    Torch(TorchNet),
+}
+
+impl Net {
+    fn load(path: Option<&PathBuf>, input: Input, device: tch::Device) -> Result<Net, Error> {
+        match path {
+            None => Ok(Net::Uniform),
+            Some(p) if p.as_os_str() == "uniform" => Ok(Net::Uniform),
+            Some(p) => Ok(Net::Torch(TorchNet::load(p, input, device)?)),
+        }
+    }
+}
+
+impl Evaluator for Net {
+    fn evaluate(&mut self, positions: &[Position], logits: &mut Vec<f32>, values: &mut Vec<f32>) -> Result<(), Error> {
+        match self {
+            Net::Uniform => Uniform.evaluate(positions, logits, values),
+            Net::Torch(net) => net.evaluate(positions, logits, values),
+        }
+    }
+}
+
+fn play_match(args: &Args, a: &mut Net, b: &mut Net) -> Result<(), Error> {
+    let mut m = Match::new(args.size, args.config.clone(), args.parallel, args.games, args.seed);
+    while m.step(a, b)? {}
+    let r = m.result;
+    println!(
+        "{{\"games\": {}, \"wins\": {}, \"games_as_white\": {}, \"wins_as_white\": {}}}",
+        r.games, r.wins, r.games_as_white, r.wins_as_white
+    );
+    Ok(())
+}
+
+fn self_play(args: &Args, evaluator: &mut Net) -> Result<(), Error> {
+    let out = args.out.as_ref().expect("checked in parse_args");
+    std::fs::create_dir_all(out)?;
     let mut selfplay =
         SelfPlay::new(args.size, args.config.clone(), args.parallel, args.games, args.seed, args.input == Input::Dual);
     let start = Instant::now();
@@ -129,7 +189,7 @@ fn run(args: Args, evaluator: &mut impl Evaluator) -> Result<(), Error> {
             return Ok(());
         }
         let stem = format!("seed{}-chunk{:05}", args.seed, chunk);
-        records.write(&args.out, &stem)?;
+        records.write(out, &stem)?;
         positions += records.len();
         *chunk += 1;
         let secs = start.elapsed().as_secs_f64();
@@ -167,11 +227,14 @@ fn restart_with_passive_openmp() -> Result<(), Error> {
 }
 
 fn main() {
-    let result = restart_with_passive_openmp().and_then(|()| parse_args()).and_then(|args| match &args.model {
-        None => run(args, &mut Uniform),
-        Some(path) => {
-            let mut net = TorchNet::load(path, args.input, args.device)?;
-            run(args, &mut net)
+    let result = restart_with_passive_openmp().and_then(|()| parse_args()).and_then(|args| {
+        let mut net = Net::load(args.model.as_ref(), args.input, args.device)?;
+        match &args.opponent {
+            None => self_play(&args, &mut net),
+            Some(path) => {
+                let mut opponent = Net::load(Some(path), args.opponent_input, args.device)?;
+                play_match(&args, &mut net, &mut opponent)
+            }
         }
     });
     if let Err(e) = result {

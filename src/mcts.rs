@@ -12,6 +12,14 @@
 //! A node's value is from the view of the player who moved into it, so a
 //! parent picks the child with the highest value.
 //!
+//! With `Config::swap` on, Black's first turn has one more child, [`SWAP`]:
+//! Black takes White's stone instead of playing (see [`Board::swap`]). The
+//! position the network sees is the same either way, only the player to move
+//! changes, so the network needs no extra output. If the analysis decides
+//! the position at that turn, Black wins: whichever side wins it, Black can
+//! choose to be that side. When Black swaps, Black's turn gives no sample,
+//! because White's next turn gives one for the same position.
+//!
 //! With `Config::analysis` on, each new position goes through the inferior
 //! cell analysis first: [`analyse`] at the root, and [`analyse_after`] from
 //! the parent's filled-in position below it. The network sees the
@@ -20,6 +28,7 @@
 //! game ends as soon as its current position is decided.
 
 use rand::rngs::SmallRng;
+use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_distr::{Distribution, Gamma};
 use rayon::prelude::*;
@@ -29,6 +38,9 @@ use crate::board::{bit, BitIter, Bits, Board, Colour, Position};
 use crate::records::Records;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The cell a node uses for the swap move. No cell of an 11x11 board uses it.
+pub const SWAP: usize = 127;
 
 /// A network: policy logits and a value for each position.
 pub trait Evaluator {
@@ -70,6 +82,8 @@ pub struct Config {
     /// its root has `simulations` visits, counting the kept ones, but always
     /// runs at least a quarter of them afresh so that the root noise matters.
     pub reuse: bool,
+    /// Play with the swap rule.
+    pub swap: bool,
 }
 
 impl Config {
@@ -85,6 +99,7 @@ impl Config {
             temperature_moves: (size * size / 8).max(1) as u32,
             analysis: true,
             reuse: true,
+            swap: true,
         }
     }
 }
@@ -202,8 +217,10 @@ impl Game {
         if self.winner.is_none() && self.root.is_none() {
             let a = Game::analysis(&self.board, config);
             let me = self.board.to_play();
+            let swap = config.swap && self.board.can_swap();
             match a.decided {
                 Some(true) => self.winner = Some(me),
+                Some(false) if swap => self.winner = Some(me),
                 Some(false) => self.winner = Some(me.other()),
                 None => self.root = Some(a),
             }
@@ -247,8 +264,13 @@ impl Game {
                 parent = idx;
                 idx = self.select_child(idx, config.c_puct);
                 let cell = self.nodes[idx].cell as usize;
-                canonical_move = board.canonical_cell(cell);
-                board.play(cell);
+                if cell == SWAP {
+                    canonical_move = SWAP;
+                    board.swap();
+                } else {
+                    canonical_move = board.canonical_cell(cell);
+                    board.play(cell);
+                }
                 self.path.push(idx as u32);
             }
             if board.winner().is_some() {
@@ -259,12 +281,19 @@ impl Game {
             }
             let a = if idx == 0 {
                 self.root.expect("root not analysed")
-            } else if config.analysis {
-                analyse_after(&self.filled[self.nodes[parent].filled as usize], canonical_move)
-            } else {
+            } else if !config.analysis {
                 Analysis::none(&board.position())
+            } else {
+                let parent_filled = &self.filled[self.nodes[parent].filled as usize];
+                if canonical_move == SWAP {
+                    // The swap leaves the canonical position as it was.
+                    analyse(parent_filled)
+                } else {
+                    analyse_after(parent_filled, canonical_move)
+                }
             };
             if let Some(to_play_wins) = a.decided {
+                let to_play_wins = to_play_wins || (config.swap && board.can_swap());
                 self.backup(if to_play_wins { -1.0 } else { 1.0 });
                 self.simulations += 1;
                 continue;
@@ -292,9 +321,15 @@ impl Game {
             total += p;
             self.nodes.push(Node::new(board.canonical_cell(c), p));
         }
-        let children = &mut self.nodes[first..];
-        for child in children.iter_mut() {
-            child.prior /= total;
+        // The network gives the swap no prior, so it gets the same prior as
+        // the network's favourite move, which is 1 before scaling.
+        let swap = config.swap && board.can_swap();
+        let scale = if swap { 1.0 / (total + 1.0) } else { 1.0 / total };
+        for child in &mut self.nodes[first..] {
+            child.prior *= scale;
+        }
+        if swap {
+            self.nodes.push(Node::new(SWAP, scale));
         }
         let count = (self.nodes.len() - first) as u8;
         let node = &mut self.nodes[idx];
@@ -351,6 +386,7 @@ impl Game {
         let first = root.first_child as usize;
         let moves = nodes[first..first + root.num_children as usize]
             .iter()
+            .filter(|c| c.cell as usize != SWAP)
             .fold(0, |m, c| m | bit(self.board.canonical_cell(c.cell as usize)));
         self.root = Some(Analysis { filled: filled[0], moves, decided: None, dead: 0, captured: 0 });
         self.nodes = nodes;
@@ -387,7 +423,8 @@ impl Game {
         }
     }
 
-    /// Visit counts of the root's children, by real cell.
+    /// Visit counts of the root's children, by real cell, with [`SWAP`] for
+    /// the swap move.
     pub fn root_visits(&self) -> Vec<(usize, u32)> {
         let root = &self.nodes[0];
         let first = root.first_child as usize;
@@ -401,14 +438,6 @@ impl Game {
         let total: u32 = children.iter().map(|c| c.visits).sum();
         // With one simulation no child has been visited, so use the priors.
         let weight = |c: &Node| if total > 0 { c.visits as f32 / total as f32 } else { c.prior };
-
-        let cells = self.board.geometry().cells;
-        let mut policy = vec![0.0; cells];
-        for c in children {
-            policy[self.board.canonical_cell(c.cell as usize)] = weight(c);
-        }
-        let root = self.root.expect("root not analysed");
-        self.samples.push(Sample { position: root.filled, policy, moves: root.moves, to_play: self.board.to_play() });
 
         let pick = if self.moves < config.temperature_moves {
             let mut r = self.rng.gen::<f32>();
@@ -426,7 +455,29 @@ impl Game {
             children.iter().enumerate().rev().max_by_key(|(_, c)| c.visits).unwrap().0
         };
         let chosen = first + pick;
-        self.board.play(self.nodes[chosen].cell as usize);
+        let cell = self.nodes[chosen].cell as usize;
+
+        if cell == SWAP {
+            self.board.swap();
+        } else {
+            // The policy target covers the cells only, so leave out the swap.
+            let cells: Vec<&Node> = children.iter().filter(|c| c.cell as usize != SWAP).collect();
+            let visits: u32 = cells.iter().map(|c| c.visits).sum();
+            let priors: f32 = cells.iter().map(|c| c.prior).sum();
+            let mut policy = vec![0.0; self.board.geometry().cells];
+            for c in cells {
+                policy[self.board.canonical_cell(c.cell as usize)] =
+                    if visits > 0 { c.visits as f32 / visits as f32 } else { c.prior / priors };
+            }
+            let root = self.root.expect("root not analysed");
+            self.samples.push(Sample {
+                position: root.filled,
+                policy,
+                moves: root.moves,
+                to_play: self.board.to_play(),
+            });
+            self.board.play(cell);
+        }
         self.moves += 1;
         if config.reuse && self.nodes[chosen].num_children > 0 {
             self.reuse_subtree(chosen, config);
@@ -560,6 +611,136 @@ impl SelfPlay {
     }
 }
 
+/// The result of a match, from network A's side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchResult {
+    pub games: usize,
+    pub wins: usize,
+    pub games_as_white: usize,
+    pub wins_as_white: usize,
+}
+
+/// Plays network A against network B.
+///
+/// Games come in pairs that start from the same first move for White, with
+/// the colours swapped, so neither network gains from the openings. The first
+/// moves are the cells in a random order, repeated if there are more pairs
+/// than cells. After that each player searches with its own network, without
+/// noise, and plays its most visited move. Trees are not kept between moves,
+/// because each player's tree must hold only its own network's values.
+pub struct Match {
+    config: Config,
+    games: Vec<Game>,
+    a_white: Vec<bool>,
+    /// Each waiting game's network (0 for A, 1 for B) and index in its batch.
+    waiting: Vec<Option<(usize, usize)>>,
+    active: Vec<bool>,
+    openings: Vec<usize>,
+    started: usize,
+    target: usize,
+    positions: [Vec<Position>; 2],
+    logits: [Vec<f32>; 2],
+    values: [Vec<f32>; 2],
+    pub result: MatchResult,
+}
+
+impl Match {
+    /// `config` sets the simulations, analysis and swap rule. Noise,
+    /// temperature and tree reuse are turned off.
+    pub fn new(size: usize, config: Config, parallel: usize, games: usize, seed: u64) -> Match {
+        let config = Config { dirichlet_fraction: 0.0, temperature_moves: 0, reuse: false, ..config };
+        let mut openings: Vec<usize> = (0..size * size).collect();
+        openings.shuffle(&mut SmallRng::seed_from_u64(seed));
+        let mut m = Match {
+            config,
+            games: Vec::new(),
+            a_white: Vec::new(),
+            waiting: Vec::new(),
+            active: Vec::new(),
+            openings,
+            started: 0,
+            target: games,
+            positions: Default::default(),
+            logits: Default::default(),
+            values: Default::default(),
+            result: MatchResult::default(),
+        };
+        for _ in 0..parallel.min(games).max(1) {
+            let (game, a_white) = m.next_game(size);
+            m.games.push(game);
+            m.a_white.push(a_white);
+            m.waiting.push(None);
+            m.active.push(true);
+        }
+        m
+    }
+
+    /// The next game of the schedule, and whether A plays White in it.
+    fn next_game(&mut self, size: usize) -> (Game, bool) {
+        let k = self.started;
+        self.started += 1;
+        let mut board = Board::new(size);
+        board.play(self.openings[(k / 2) % self.openings.len()]);
+        (Game::new(board, k as u64), k.is_multiple_of(2))
+    }
+
+    /// Evaluates each network's waiting positions, then hands each game its
+    /// result and advances it. Returns false once all games are finished.
+    pub fn step(&mut self, a: &mut impl Evaluator, b: &mut impl Evaluator) -> Result<bool, Error> {
+        let cells = self.games[0].board().geometry().cells;
+        if !self.positions[0].is_empty() {
+            a.evaluate(&self.positions[0], &mut self.logits[0], &mut self.values[0])?;
+        }
+        if !self.positions[1].is_empty() {
+            b.evaluate(&self.positions[1], &mut self.logits[1], &mut self.values[1])?;
+        }
+        let (logits, values, config) = (&self.logits, &self.values, &self.config);
+        let steps: Vec<Option<Step>> = self
+            .games
+            .par_iter_mut()
+            .zip(&mut self.waiting)
+            .zip(&self.active)
+            .map(|((g, w), &active)| {
+                if let Some((net, k)) = w.take() {
+                    g.receive(&logits[net][k * cells..(k + 1) * cells], values[net][k], config);
+                }
+                active.then(|| g.advance(config))
+            })
+            .collect();
+
+        self.positions[0].clear();
+        self.positions[1].clear();
+        for (i, step) in steps.into_iter().enumerate() {
+            match step {
+                Some(Step::Evaluate(p)) => {
+                    // The whole search uses the network of the player to move
+                    // at the root, whoever moves at the leaf.
+                    let a_to_move = (self.games[i].board().to_play() == Colour::White) == self.a_white[i];
+                    let net = if a_to_move { 0 } else { 1 };
+                    self.waiting[i] = Some((net, self.positions[net].len()));
+                    self.positions[net].push(p);
+                }
+                Some(Step::Finished) => {
+                    let white_won = self.games[i].winner() == Some(Colour::White);
+                    let r = &mut self.result;
+                    r.games += 1;
+                    r.wins += (white_won == self.a_white[i]) as usize;
+                    r.games_as_white += self.a_white[i] as usize;
+                    r.wins_as_white += (self.a_white[i] && white_won) as usize;
+                    if self.started < self.target {
+                        let size = self.games[i].board().size();
+                        (self.games[i], self.a_white[i]) = self.next_game(size);
+                    } else {
+                        self.active[i] = false;
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(!self.positions[0].is_empty() || !self.positions[1].is_empty() || self.active.contains(&true))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +766,7 @@ mod tests {
             let first = node.first_child as usize;
             let cells = game.nodes[first..first + node.num_children as usize]
                 .iter()
+                .filter(|c| c.cell as usize != SWAP)
                 .fold(0, |m, c| m | bit(game.board.canonical_cell(c.cell as usize)));
             assert_eq!(cells, root.moves);
         }
