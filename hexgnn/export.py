@@ -44,7 +44,7 @@ def main(argv=None):
     parser.add_argument("output")
     parser.add_argument("--dissertation", action="store_true", help="the checkpoint was trained with --dissertation")
     args = parser.parse_args(argv)
-    model = HexGridGNN(residual=not args.dissertation)
+    model = HexGridGNN(residual=not args.dissertation, value_norm=not args.dissertation)
     model.load_state_dict(torch.load(args.checkpoint, map_location="cpu"))
     export(model, args.output)
 

@@ -23,7 +23,10 @@ cover only a cell and its six neighbours.
 
 The GNNs have residual connections: each layer adds its output to its input.
 The dissertation's GNNs had none, and its GraphSAGE had no batch norm.
-`--dissertation` trains those versions.
+Every model's value head now puts batch norm on the pooled features. Without
+it, the pooled sum grows with the board: on 11x11 the inputs to tanh start in
+the tens, and the value head learns very slowly. `--dissertation` trains the
+versions without these changes.
 
 [gnn-neurobenzene](https://github.com/charliejhart/gnn-neurobenzene) runs a
 trained HexGridGNN inside MoHex's search. `hexgnn.selfplay` trains the same
@@ -153,6 +156,9 @@ The dissertation used a Colab notebook, which is in the git history (commit
   grid models now get the transposed board and the two edge features.
 - The Shannon models' pooling took the sum three times, instead of the sum,
   maximum and mean.
+- The value heads took the pooled sum without normalising it. On 11x11 the
+  untrained models gave inputs to tanh between 11 and 74, so tanh was
+  saturated from the start.
 
 The dissertation's results came from the notebook, so they are not repeated
 here.

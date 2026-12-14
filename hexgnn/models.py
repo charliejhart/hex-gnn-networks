@@ -76,9 +76,17 @@ def _norm_last(norm, h):
 
 
 class _ValueHead(nn.Module):
-    def __init__(self, dim):
+    """MLP on the pooled sum, maximum and mean of the node features.
+
+    The sum grows with the board, so on 11x11 the unnormalised head starts
+    with inputs to tanh in the tens and learns very slowly. norm=True puts
+    batch norm on the pooled features first. The dissertation used norm=False.
+    """
+
+    def __init__(self, dim, norm=True):
         super().__init__()
-        self.net = nn.Sequential(nn.Linear(3 * dim, dim), nn.ReLU(), nn.Linear(dim, 1))
+        layers = [nn.BatchNorm1d(3 * dim)] if norm else []
+        self.net = nn.Sequential(*layers, nn.Linear(3 * dim, dim), nn.ReLU(), nn.Linear(dim, 1))
 
     def forward(self, pooled):
         return torch.tanh(self.net(pooled)).squeeze(-1)
@@ -114,14 +122,14 @@ class HexGridGNN(nn.Module):
 
     graph_input = False
 
-    def __init__(self, hidden_dim=128, num_layers=10, residual=True, size=hb.SIZE):
+    def __init__(self, hidden_dim=128, num_layers=10, residual=True, size=hb.SIZE, value_norm=True):
         super().__init__()
         self.residual = residual
         self.first = nn.Linear(hb.GRID_FEATURES, hidden_dim)
         self.layers = nn.ModuleList(MPNNLayer(hidden_dim) for _ in range(num_layers))
         self.norms = nn.ModuleList(_LastDimNorm(hidden_dim) for _ in range(num_layers))
         self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
-        self.value = _ValueHead(hidden_dim)
+        self.value = _ValueHead(hidden_dim, norm=value_norm)
         self.register_buffer("adjacency", hb.grid_adjacency(size), persistent=False)
 
     def forward(self, x, adjacency=None):
@@ -137,13 +145,13 @@ class CNN(nn.Module):
 
     graph_input = False
 
-    def __init__(self, hidden_dim=128, num_layers=9):
+    def __init__(self, hidden_dim=128, num_layers=9, value_norm=True):
         super().__init__()
         convs = [nn.Conv2d(hb.GRID_FEATURES, hidden_dim, kernel_size=5, padding=2)]
         convs += [nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1) for _ in range(num_layers - 1)]
         self.convs = nn.ModuleList(convs)
         self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
-        self.value = _ValueHead(hidden_dim)
+        self.value = _ValueHead(hidden_dim, norm=value_norm)
 
     def forward(self, x):
         h = _to_image(x)
@@ -199,12 +207,12 @@ class ResCNN(nn.Module):
 
     graph_input = False
 
-    def __init__(self, hidden_dim=64, num_blocks=8):
+    def __init__(self, hidden_dim=64, num_blocks=8, value_norm=True):
         super().__init__()
         self.stem = nn.Sequential(HexConv(hb.GRID_FEATURES, hidden_dim), nn.BatchNorm2d(hidden_dim), nn.ReLU())
         self.blocks = nn.Sequential(*(_ResBlock(hidden_dim) for _ in range(num_blocks)))
         self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
-        self.value = _ValueHead(hidden_dim)
+        self.value = _ValueHead(hidden_dim, norm=value_norm)
 
     def forward(self, x):
         return _image_heads(self, self.blocks(self.stem(_to_image(x))))
@@ -232,7 +240,7 @@ class ShannonGNN(nn.Module):
     graph_input = True
 
     def __init__(self, hidden_dim=128, num_layers=10, layer="mpnn", random_dims=0,
-                 batch_norm=True, residual=True):
+                 batch_norm=True, residual=True, value_norm=True):
         super().__init__()
         self.random_dims = random_dims
         self.residual = residual
@@ -242,7 +250,7 @@ class ShannonGNN(nn.Module):
         self.norms = nn.ModuleList(
             nn.BatchNorm1d(hidden_dim) if batch_norm else nn.Identity() for _ in range(num_layers))
         self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
-        self.value = _ValueHead(hidden_dim)
+        self.value = _ValueHead(hidden_dim, norm=value_norm)
 
     def forward(self, x, edge_index, batch, num_graphs):
         if self.random_dims:
@@ -292,14 +300,14 @@ class DualGNN(nn.Module):
     graph_input = True
     dual = True
 
-    def __init__(self, hidden_dim=128, num_layers=10, residual=True):
+    def __init__(self, hidden_dim=128, num_layers=10, residual=True, value_norm=True):
         super().__init__()
         self.residual = residual
         self.first = nn.Linear(DUAL_FEATURES, hidden_dim)
         self.layers = nn.ModuleList(RelationalLayer(hidden_dim) for _ in range(num_layers))
         self.norms = nn.ModuleList(nn.BatchNorm1d(hidden_dim) for _ in range(num_layers))
         self.policy = NodeMLP(hidden_dim, hidden_dim, 1)
-        self.value = _ValueHead(hidden_dim)
+        self.value = _ValueHead(hidden_dim, norm=value_norm)
 
     def forward(self, x, graph, batch, num_graphs):
         h = _message_passing(self.first(x), self.layers, self.norms, graph, self.residual)
@@ -310,24 +318,25 @@ def build(name, dissertation=False, size=hb.SIZE):
     """Build a model by name.
 
     dissertation=True gives the configurations from the dissertation: no
-    residual connections, and no batch norm in GraphSAGE. size is the board
-    size; only HexGridGNN needs it, for its grid.
+    residual connections, no batch norm in GraphSAGE, and no batch norm in
+    the value head. size is the board size; only HexGridGNN needs it, for its
+    grid.
     """
-    residual = not dissertation
+    new = not dissertation
     if name == "cnn":
-        return CNN()
+        return CNN(value_norm=new)
     if name == "rescnn":
-        return ResCNN()
+        return ResCNN(value_norm=new)
     if name == "hexgrid":
-        return HexGridGNN(residual=residual, size=size)
+        return HexGridGNN(residual=new, size=size, value_norm=new)
     if name == "shannon":
-        return ShannonGNN(residual=residual)
+        return ShannonGNN(residual=new, value_norm=new)
     if name == "shannon-rni":
-        return ShannonGNN(random_dims=6, residual=residual)
+        return ShannonGNN(random_dims=6, residual=new, value_norm=new)
     if name == "sage":
-        return ShannonGNN(layer="sage", batch_norm=not dissertation, residual=residual)
+        return ShannonGNN(layer="sage", batch_norm=new, residual=new, value_norm=new)
     if name == "dual":
-        return DualGNN(residual=residual)
+        return DualGNN(residual=new, value_norm=new)
     raise ValueError(f"unknown model {name!r}")
 
 

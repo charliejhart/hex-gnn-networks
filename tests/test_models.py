@@ -107,3 +107,21 @@ def test_export_matches_model(residual, game_file, tmp_path):
     assert out.shape == (1, 122)
     assert torch.allclose(out[0, :121], policy[0], atol=1e-5)
     assert torch.allclose(out[0, 121], value[0], atol=1e-5)
+
+
+@pytest.mark.parametrize("name", [m for m in hm.MODEL_NAMES])
+def test_value_head_starts_unsaturated_on_11x11(name, game_file):
+    # Sum pooling over 121 cells used to give tanh inputs in the tens at
+    # initialisation, where the value head barely learns.
+    torch.manual_seed(0)
+    p = hd.parse_games(game_file, max_games=5)
+    model = hm.build(name).train()
+    inputs = {}
+    model.value.net[-1].register_forward_hook(lambda mod, args, out: inputs.setdefault("pre", out))
+    indices = list(range(min(32, len(p.values))))
+    if model.graph_input:
+        batch = hd.GraphCollate(p)(indices)
+        model(batch.x, batch.edge_index, batch.batch, len(indices))
+    else:
+        model(hd.GridCollate(p)(indices).x)
+    assert inputs["pre"].abs().mean() < 3
