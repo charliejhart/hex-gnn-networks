@@ -311,6 +311,7 @@ def main(argv=None):
     parser.add_argument("--size", type=int, default=9)
     parser.add_argument("--engine", required=True, help="path to the hex-selfplay binary")
     parser.add_argument("--out", required=True)
+    parser.add_argument("--hidden-dim", type=int, help="the model's width (default: the model's own); give the same value to resume")
     parser.add_argument("--init", help="start from these weights, such as a best.pt trained on MoHex games")
     parser.add_argument("--generations", type=int, default=100)
     parser.add_argument("--games", type=int, default=1000, help="games per generation")
@@ -342,7 +343,7 @@ def main(argv=None):
     amp = device.type == "cuda" and not args.no_amp
     swap = not args.no_swap
 
-    model = hm.build(args.model, size=args.size).to(device)
+    model = hm.build(args.model, size=args.size, hidden_dim=args.hidden_dim).to(device)
     kind = input_kind(model)
     optimiser = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     start = 0

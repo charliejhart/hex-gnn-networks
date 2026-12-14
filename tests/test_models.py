@@ -125,3 +125,8 @@ def test_value_head_starts_unsaturated_on_11x11(name, game_file):
     else:
         model(hd.GridCollate(p)(indices).x)
     assert inputs["pre"].abs().mean() < 3
+
+
+def test_build_takes_a_width():
+    assert hm.build("dual", hidden_dim=64).first.out_features == 64
+    assert hm.build("rescnn", hidden_dim=32).policy.first.in_features == 32

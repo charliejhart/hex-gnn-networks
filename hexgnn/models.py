@@ -314,29 +314,30 @@ class DualGNN(nn.Module):
         return self.policy(h).squeeze(-1), self.value(_pool_graphs(h, batch, num_graphs))
 
 
-def build(name, dissertation=False, size=hb.SIZE):
+def build(name, dissertation=False, size=hb.SIZE, hidden_dim=None):
     """Build a model by name.
 
     dissertation=True gives the configurations from the dissertation: no
     residual connections, no batch norm in GraphSAGE, and no batch norm in
     the value head. size is the board size; only HexGridGNN needs it, for its
-    grid.
+    grid. hidden_dim, if given, replaces the model's default width.
     """
     new = not dissertation
+    width = {} if hidden_dim is None else {"hidden_dim": hidden_dim}
     if name == "cnn":
-        return CNN(value_norm=new)
+        return CNN(value_norm=new, **width)
     if name == "rescnn":
-        return ResCNN(value_norm=new)
+        return ResCNN(value_norm=new, **width)
     if name == "hexgrid":
-        return HexGridGNN(residual=new, size=size, value_norm=new)
+        return HexGridGNN(residual=new, size=size, value_norm=new, **width)
     if name == "shannon":
-        return ShannonGNN(residual=new, value_norm=new)
+        return ShannonGNN(residual=new, value_norm=new, **width)
     if name == "shannon-rni":
-        return ShannonGNN(random_dims=6, residual=new, value_norm=new)
+        return ShannonGNN(random_dims=6, residual=new, value_norm=new, **width)
     if name == "sage":
-        return ShannonGNN(layer="sage", batch_norm=new, residual=new, value_norm=new)
+        return ShannonGNN(layer="sage", batch_norm=new, residual=new, value_norm=new, **width)
     if name == "dual":
-        return DualGNN(residual=new, value_norm=new)
+        return DualGNN(residual=new, value_norm=new, **width)
     raise ValueError(f"unknown model {name!r}")
 
 
