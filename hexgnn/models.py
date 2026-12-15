@@ -314,16 +314,19 @@ class DualGNN(nn.Module):
         return self.policy(h).squeeze(-1), self.value(_pool_graphs(h, batch, num_graphs))
 
 
-def build(name, dissertation=False, size=hb.SIZE, hidden_dim=None):
+def build(name, dissertation=False, size=hb.SIZE, hidden_dim=None, depth=None):
     """Build a model by name.
 
     dissertation=True gives the configurations from the dissertation: no
     residual connections, no batch norm in GraphSAGE, and no batch norm in
     the value head. size is the board size; only HexGridGNN needs it, for its
-    grid. hidden_dim, if given, replaces the model's default width.
+    grid. hidden_dim and depth, if given, replace the model's default width
+    and number of layers (residual blocks for ResCNN).
     """
     new = not dissertation
     width = {} if hidden_dim is None else {"hidden_dim": hidden_dim}
+    if depth is not None:
+        width["num_blocks" if name == "rescnn" else "num_layers"] = depth
     if name == "cnn":
         return CNN(value_norm=new, **width)
     if name == "rescnn":

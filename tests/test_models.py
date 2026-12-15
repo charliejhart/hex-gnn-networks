@@ -130,3 +130,5 @@ def test_value_head_starts_unsaturated_on_11x11(name, game_file):
 def test_build_takes_a_width():
     assert hm.build("dual", hidden_dim=64).first.out_features == 64
     assert hm.build("rescnn", hidden_dim=32).policy.first.in_features == 32
+    assert len(hm.build("dual", depth=5).layers) == 5
+    assert len(hm.build("rescnn", depth=4).blocks) == 4
